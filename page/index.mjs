@@ -19,6 +19,33 @@ function readFileAsBase64(file) {
   });
 }
 
+function readFileAsText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Failed to read file"));
+    reader.readAsText(file, "utf-8");
+  });
+}
+
+function downloadJsonFile(filename, data) {
+  const jsonText = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function extBadgeClass(ext, sourceType) {
   const e = String(ext || "").toLowerCase();
   if (e === ".pdf") return "ekb-ext-badge ekb-ext-pdf";
@@ -60,15 +87,20 @@ export async function mount(root, api) {
     toast: null,
     busy: false,
 
-    // New / edit KB inline form
+    // New / edit KB inline form & JSON backup import
     showNewKbForm: false,
     editingKbId: null,
+    importKbJsonOpen: false,
+    importKbJsonTarget: "current", // current | new
+    importKbJsonText: "",
 
     // Doc Detail Drawer
     detailDoc: null,
     detailIndexMd: "",
     detailIndexPath: "",
-    detailSubtab: "edit", // edit | markdown | segments
+    detailRevisions: [],
+    detailRelated: null,
+    detailSubtab: "edit", // edit | related | revisions | markdown | segments
     detailExcerpt: null,
 
     // Import & Session Assist Drawer
@@ -86,11 +118,15 @@ export async function mount(root, api) {
       problemsText: "",
       tagsText: "",
       notes: "",
+      resolveGapId: "",
+      resolveGapQuery: "",
     },
     assistFiles: [],
     assistHarnessId: "",
     assistPrompt: "",
     assistFollowUp: "",
+    assistResolveGapId: "",
+    assistResolveGapQuery: "",
     assistJob: null,
     assistDraftEntries: [],
     assistNote: "",
@@ -102,6 +138,11 @@ export async function mount(root, api) {
     hitTopK: 6,
     hitUseRerank: true,
     hitQuery: "",
+    hitIntent: "",
+    hitTagsText: "",
+    hitExt: "",
+    hitMinScore: "0.05",
+    hitRecordGaps: true,
     hitResult: null,
     hitShowMcpPreview: false,
 
@@ -207,12 +248,34 @@ export async function mount(root, api) {
       state.detailDoc = res.document;
       state.detailIndexMd = res.indexMarkdown || "";
       state.detailIndexPath = res.indexFilePath || "";
+      state.detailRevisions = res.revisions || [];
+      state.detailRelated = res.related || null;
       state.detailSubtab = subtab;
       state.detailExcerpt = null;
       render();
     } catch (err) {
       setError(err);
     }
+  }
+
+  function openImportForGap(gap, mode = "quick") {
+    if (!gap) return;
+    if (mode === "quick") {
+      state.quickDraft = {
+        ...state.quickDraft,
+        kbId: state.selectedKbId || state.overview?.kbs?.[0]?.id || "",
+        sourceType: "note",
+        title: gap.query,
+        problemsText: gap.query,
+        resolveGapId: gap.id,
+        resolveGapQuery: gap.query,
+      };
+    } else {
+      state.assistResolveGapId = gap.id;
+      state.assistResolveGapQuery = gap.query;
+      state.assistPrompt = `群聊高频缺失问题：「${gap.query}」。请结合所选资料提取相关章节大纲与直接回答该问题的外脑索引卡。`;
+    }
+    openImportDrawer(mode);
   }
 
   function openImportDrawer(mode = "quick") {
@@ -303,12 +366,13 @@ export async function mount(root, api) {
 
   function renderNavTabs() {
     const ov = state.overview;
+    const openGapCount = ov?.summary?.openGapCount ?? 0;
     const items = [
-      { id: "kbs", label: t("tab.kbs"), count: ov?.summary?.docCount ?? 0 },
-      { id: "rooms", label: t("tab.rooms"), count: ov?.summary?.roomCount ?? 0 },
-      { id: "hitTest", label: t("tab.hitTest"), count: null },
-      { id: "models", label: t("tab.models"), count: ov?.models?.length ?? 0 },
-      { id: "mcp", label: t("tab.mcp"), count: null },
+      { id: "kbs", label: t("tab.kbs"), count: ov?.summary?.docCount ?? 0, amber: false },
+      { id: "rooms", label: t("tab.rooms"), count: ov?.summary?.roomCount ?? 0, amber: false },
+      { id: "hitTest", label: t("tab.hitTest"), count: openGapCount > 0 ? openGapCount : null, amber: true },
+      { id: "models", label: t("tab.models"), count: ov?.models?.length ?? 0, amber: false },
+      { id: "mcp", label: t("tab.mcp"), count: ov?.tools?.length ?? null, amber: false },
     ];
     return `
       <nav class="ekb-tabs" role="tablist">
@@ -317,7 +381,7 @@ export async function mount(root, api) {
             (it) => `
           <button type="button" role="tab" class="ekb-tab ${state.tab === it.id ? "active" : ""}" data-tab="${it.id}">
             ${escapeHtml(it.label)}
-            ${it.count !== null ? `<span class="ekb-tab-count">${it.count}</span>` : ""}
+            ${it.count !== null ? `<span class="ekb-tab-count ${it.amber ? "ekb-tab-count-amber" : ""}">${it.count}</span>` : ""}
           </button>`,
           )
           .join("")}
@@ -356,6 +420,10 @@ export async function mount(root, api) {
               <div class="ekb-field">
                 <label class="ekb-label">简介</label>
                 <textarea class="ekb-textarea" name="description" rows="2" placeholder="说明该外脑存放什么资料、适合什么场景查阅"></textarea>
+              </div>
+              <div class="ekb-field">
+                <label class="ekb-label">Agent 检索上下文（可选 · 随召回自动返回）</label>
+                <textarea class="ekb-textarea" name="agentContext" rows="2" placeholder="例如：本库为生产环境架构规范，遇到冲突时以最新版本号为准"></textarea>
               </div>
               <label class="ekb-switch" style="margin-bottom:10px">
                 <input type="checkbox" name="allowAgentWrite" checked />
@@ -405,12 +473,15 @@ export async function mount(root, api) {
                 ${activeKb.description ? `<div class="ekb-hint" style="margin-top:3px">${escapeHtml(activeKb.description)}</div>` : ""}
               </div>
               <div class="ekb-row">
+                <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-edit-kb" data-kb-id="${escapeHtml(activeKb.id)}">${escapeHtml(t("btn.editKb"))}</button>
                 <button type="button" class="ekb-btn ekb-btn-sm" data-action="check-health" data-kb-id="${escapeHtml(activeKb.id)}">${escapeHtml(t("btn.healthCheck"))}</button>
                 ${
                   hasEmbedding
                     ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-action="embed-kb" data-kb-id="${escapeHtml(activeKb.id)}">${escapeHtml(t("btn.embedKb"))}</button>`
                     : ""
                 }
+                <button type="button" class="ekb-btn ekb-btn-sm" data-action="export-kb" data-kb-id="${escapeHtml(activeKb.id)}">${escapeHtml(t("btn.exportKb"))}</button>
+                <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-import-kb">${escapeHtml(t("btn.importKb"))}</button>
                 <button type="button" class="ekb-btn ekb-btn-sm" data-action="copy-kb-mcp" data-kb-slug="${escapeHtml(activeKb.slug)}">复制单库 MCP</button>
                 ${
                   kbs.length > 1
@@ -420,8 +491,102 @@ export async function mount(root, api) {
               </div>
             </div>
 
+            ${
+              state.editingKbId === activeKb.id
+                ? `
+              <form class="ekb-inline-panel" data-form="update-kb">
+                <input type="hidden" name="kbId" value="${escapeHtml(activeKb.id)}" />
+                <div class="ekb-row">
+                  <div class="ekb-field ekb-grow">
+                    <label class="ekb-label">知识库名称</label>
+                    <input class="ekb-input" name="name" value="${escapeHtml(activeKb.name)}" required />
+                  </div>
+                  <div class="ekb-field" style="min-width:170px">
+                    <label class="ekb-label">可见作用域</label>
+                    <select class="ekb-select" name="scope">
+                      <option value="global" ${activeKb.scope === "global" ? "selected" : ""}>全局公共</option>
+                      <option value="shared" ${activeKb.scope === "shared" ? "selected" : ""}>自由共享</option>
+                      <option value="room" ${activeKb.scope === "room" ? "selected" : ""}>群专属</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="ekb-field">
+                  <label class="ekb-label">简介</label>
+                  <input class="ekb-input" name="description" value="${escapeHtml(activeKb.description || "")}" />
+                </div>
+                <div class="ekb-field">
+                  <label class="ekb-label">${escapeHtml(t("kb.agentContext"))}</label>
+                  <textarea class="ekb-textarea" name="agentContext" rows="2" placeholder="说明本库领域边界、权威性、引用规范，会在每次 kb_search 结果顶部自动提供给 Agent">${escapeHtml(activeKb.agentContext || "")}</textarea>
+                </div>
+                <div class="ekb-row">
+                  <div class="ekb-field" style="width:170px">
+                    <label class="ekb-label">混合关键词权重 (0.05–0.95)</label>
+                    <input class="ekb-input" type="number" step="0.05" min="0.05" max="0.95" name="keywordWeight" value="${activeKb.keywordWeight ?? 0.45}" />
+                  </div>
+                  <div class="ekb-field" style="width:170px">
+                    <label class="ekb-label">默认最低分阈值 (0–0.9)</label>
+                    <input class="ekb-input" type="number" step="0.01" min="0" max="0.9" name="defaultMinScore" value="${activeKb.defaultMinScore ?? 0.05}" />
+                  </div>
+                  <label class="ekb-switch" style="margin-top:12px">
+                    <input type="checkbox" name="allowAgentWrite" ${activeKb.allowAgentWrite ? "checked" : ""} />
+                    允许 Agent 通过 MCP 写入索引
+                  </label>
+                </div>
+                <div class="ekb-row">
+                  <button type="submit" class="ekb-btn ekb-btn-sm ekb-btn-primary">保存知识库设置</button>
+                  <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-edit-kb">取消</button>
+                </div>
+              </form>
+            `
+                : ""
+            }
+
+            ${
+              state.importKbJsonOpen
+                ? `
+              <form class="ekb-inline-panel" data-form="import-kb-json">
+                <div class="ekb-card-header" style="margin-bottom:8px">
+                  <strong style="font-size:13px">导入知识库 JSON 备份（不含任何 API Key）</strong>
+                  <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-import-kb">收起</button>
+                </div>
+                <div class="ekb-row" style="margin-bottom:8px">
+                  <select class="ekb-select" name="targetMode" style="width:auto">
+                    <option value="current" ${state.importKbJsonTarget === "current" ? "selected" : ""}>合并导入到当前库（${escapeHtml(activeKb.name)}）</option>
+                    <option value="new" ${state.importKbJsonTarget === "new" ? "selected" : ""}>创建为新知识库</option>
+                  </select>
+                  <label class="ekb-btn ekb-btn-sm" style="margin:0">
+                    选择 .json 文件
+                    <input type="file" accept=".json,application/json" style="display:none" data-import-json-file />
+                  </label>
+                  <label class="ekb-switch">
+                    <input type="checkbox" name="dedupe" checked />
+                    自动去重跳过相似条目
+                  </label>
+                </div>
+                <div class="ekb-field">
+                  <textarea class="ekb-textarea" name="jsonText" rows="4" data-import-json-text placeholder="粘贴导出的 codexhost-external-brain-kb-v1 JSON 内容，或点击上方选择 .json 文件...">${escapeHtml(state.importKbJsonText)}</textarea>
+                </div>
+                <div class="ekb-row">
+                  <button type="submit" class="ekb-btn ekb-btn-sm ekb-btn-primary">开始导入备份</button>
+                </div>
+              </form>
+            `
+                : ""
+            }
+
+            ${
+              activeKb.agentContext
+                ? `
+              <div class="ekb-context-box">
+                <span class="ekb-context-label">Agent 上下文：</span>
+                <span>${escapeHtml(activeKb.agentContext)}</span>
+              </div>
+            `
+                : ""
+            }
+
             <div class="ekb-toolbar">
-              <input class="ekb-input" data-doc-search placeholder="搜索当前库索引（标题、摘要、路径、关联问题、标签）..." value="${escapeHtml(state.docQuery)}" />
+              <input class="ekb-input" data-doc-search placeholder="搜索当前库索引（标题、摘要、路径、关联问题、标签）... 按 / 快速聚焦" value="${escapeHtml(state.docQuery)}" />
               <select class="ekb-select" data-doc-ext>
                 <option value="" ${!state.docExtFilter ? "selected" : ""}>全部类型</option>
                 <option value=".pdf" ${state.docExtFilter === ".pdf" ? "selected" : ""}>PDF</option>
@@ -465,15 +630,20 @@ export async function mount(root, api) {
                     ${doc.filePath ? `<div class="ekb-doc-path" title="${escapeHtml(doc.filePath)}">${escapeHtml(doc.sourceType === "vault_file" ? "[托管] " : "[引用] ")}${escapeHtml(doc.filePath)}</div>` : ""}
                     <div class="ekb-tags">
                       <span class="ekb-tag">${escapeHtml(doc.shortId)}</span>
+                      <span class="ekb-tag">v${doc.version || 1}</span>
                       <span class="ekb-tag">关联问题 ${doc.problems.length}</span>
                       <span class="ekb-tag">大纲 ${doc.outline.length}</span>
+                      ${doc.hitCount > 0 ? `<span class="ekb-tag">命中 ${doc.hitCount}</span>` : ""}
+                      ${doc.links?.length > 0 ? `<span class="ekb-tag">互链 ${doc.links.length}</span>` : ""}
                       ${doc.segmentCount > 1 ? `<span class="ekb-tag">分段 ${doc.segmentCount}</span>` : ""}
                       ${doc.tags.map((tag) => `<span class="ekb-tag">#${escapeHtml(tag)}</span>`).join("")}
                     </div>
+                    ${doc.lastFeedbackNote ? `<div class="ekb-feedback-note">最近反馈：${escapeHtml(doc.lastFeedbackNote)}</div>` : ""}
                     <div class="ekb-doc-foot">
-                      <span>${doc.fileSize ? `${formatBytes(doc.fileSize)} · ` : ""}更新于 ${escapeHtml(formatRelativeTime(doc.updatedAt))} · 创建者 ${escapeHtml(doc.createdBy)}</span>
+                      <span>${doc.fileSize ? `${formatBytes(doc.fileSize)} · ` : ""}更新于 ${escapeHtml(formatRelativeTime(doc.updatedAt, state.locale))} · 创建者 ${escapeHtml(doc.createdBy)}</span>
                       <div class="ekb-row">
                         <button type="button" class="ekb-btn ekb-btn-sm" data-open-doc="${escapeHtml(doc.id)}">编辑索引</button>
+                        <button type="button" class="ekb-btn ekb-btn-sm" data-open-doc-related="${escapeHtml(doc.id)}">图谱</button>
                         <button type="button" class="ekb-btn ekb-btn-sm" data-open-doc-md="${escapeHtml(doc.id)}">.index.md</button>
                         <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-danger" data-delete-doc="${escapeHtml(doc.id)}">删除</button>
                       </div>
@@ -627,14 +797,15 @@ export async function mount(root, api) {
     const ov = state.overview;
     const kbs = ov?.kbs || [];
     const rooms = ov?.rooms || [];
+    const openGaps = ov?.openGaps || [];
     const res = state.hitResult;
 
     return `
       <div class="ekb-card">
         <div class="ekb-card-header">
           <div>
-            <h2 class="ekb-card-title">命中测试（借鉴 MaxKB · 所见即所得调试外脑召回）</h2>
-            <div class="ekb-hint">模拟群聊 Agent 调用 <code>kb_search</code>，实时查看零配置索引检索或混合向量+重排的得分构成与最终返回上下文。</div>
+            <h2 class="ekb-card-title">命中测试（FTS5 BM25 + 可选向量混合 · 所见即所得调试外脑召回）</h2>
+            <div class="ekb-hint">模拟群聊 Agent 调用 <code>kb_search</code>，实时查看 BM25 词频、意图消歧、元数据筛选或混合向量+重排的得分构成与最终上下文。</div>
           </div>
         </div>
 
@@ -657,19 +828,34 @@ export async function mount(root, api) {
             </select>
             <select class="ekb-select" name="mode" style="width:auto">
               <option value="auto" ${state.hitMode === "auto" ? "selected" : ""}>自动模式（推荐）</option>
-              <option value="index" ${state.hitMode === "index" ? "selected" : ""}>纯外脑索引（零向量）</option>
+              <option value="index" ${state.hitMode === "index" ? "selected" : ""}>纯外脑索引（BM25 零向量）</option>
               <option value="hybrid" ${state.hitMode === "hybrid" ? "selected" : ""}>混合检索（索引 + 向量）</option>
               <option value="vector" ${state.hitMode === "vector" ? "selected" : ""}>纯向量语义</option>
             </select>
-            <input class="ekb-input" name="topK" type="number" min="1" max="20" value="${state.hitTopK}" style="width:84px" title="Top-K" />
+            <input class="ekb-input" name="topK" type="number" min="1" max="20" value="${state.hitTopK}" style="width:76px" title="Top-K" />
             <label class="ekb-switch">
               <input type="checkbox" name="useRerank" ${state.hitUseRerank ? "checked" : ""} />
               启用 Rerank
+            </label>
+            <label class="ekb-switch">
+              <input type="checkbox" name="recordGaps" ${state.hitRecordGaps ? "checked" : ""} />
+              未命中计入缺口
             </label>
           </div>
           <div class="ekb-row">
             <input class="ekb-input ekb-grow" name="query" placeholder="输入测试问题，例如：OAuth 令牌过期怎么刷新 / 支付网关错误码在哪一页？" value="${escapeHtml(state.hitQuery)}" required />
             <button type="submit" class="ekb-btn ekb-btn-primary">执行命中测试</button>
+          </div>
+          <div class="ekb-filter-bar">
+            <input class="ekb-input ekb-grow" name="intent" style="min-width:190px" placeholder="检索消歧意图（可选，如：后端回调验签而非前端页面）" value="${escapeHtml(state.hitIntent)}" />
+            <input class="ekb-input" name="tags" style="width:170px" placeholder="标签过滤（逗号分隔）" value="${escapeHtml(state.hitTagsText)}" />
+            <select class="ekb-select" name="ext" style="width:auto">
+              <option value="" ${!state.hitExt ? "selected" : ""}>全部文件类型</option>
+              <option value=".pdf" ${state.hitExt === ".pdf" ? "selected" : ""}>仅 PDF</option>
+              <option value=".md" ${state.hitExt === ".md" ? "selected" : ""}>仅 Markdown</option>
+              <option value=".txt" ${state.hitExt === ".txt" ? "selected" : ""}>仅 TXT</option>
+            </select>
+            <input class="ekb-input" name="minScore" type="number" step="0.01" min="0" max="0.95" value="${escapeHtml(state.hitMinScore)}" style="width:86px" title="最低分阈值" />
           </div>
         </form>
 
@@ -683,6 +869,7 @@ export async function mount(root, api) {
                 <span class="ekb-pill ekb-pill-teal">生效模式：${escapeHtml(res.effectiveMode)}</span>
                 ${res.usedEmbeddingModel ? `<span class="ekb-pill ekb-pill-indigo">向量：${escapeHtml(res.usedEmbeddingModel)}</span>` : ""}
                 ${res.usedRerankModel ? `<span class="ekb-pill ekb-pill-indigo">重排：${escapeHtml(res.usedRerankModel)}</span>` : ""}
+                ${res.gapRecorded ? `<span class="ekb-pill ekb-pill-amber">已记入知识缺口</span>` : ""}
               </div>
               <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-hit-mcp-preview">
                 ${state.hitShowMcpPreview ? "隐藏" : "查看"} Agent 收到的 MCP 原文
@@ -690,21 +877,34 @@ export async function mount(root, api) {
             </div>
             ${res.warning ? `<div class="ekb-banner ekb-banner-error">${escapeHtml(res.warning)}</div>` : ""}
             ${
+              res.kbContexts?.length
+                ? `
+              <div class="ekb-context-box">
+                <span class="ekb-context-label">自动注入的 KB 上下文：</span>
+                <span>${res.kbContexts.map((c) => `[${escapeHtml(c.kbName)}] ${escapeHtml(c.context)}`).join(" · ")}</span>
+              </div>
+            `
+                : ""
+            }
+            ${
               state.hitShowMcpPreview
                 ? `<pre class="ekb-code" style="margin-bottom:12px">${escapeHtml(res.mcpPreviewText || "")}</pre>`
                 : ""
             }
             ${
               res.hits.length === 0
-                ? `<div class="ekb-empty">未命中任何索引卡，建议给对应文档补充「关联问题」或摘要关键词。</div>`
+                ? `<div class="ekb-empty">未命中任何索引卡，建议给对应文档补充「关联问题」，或直接从下方「知识缺口雷达」一键补建索引卡。</div>`
                 : res.hits
                     .map(
                       (h, idx) => `
                   <div class="ekb-hit-card">
                     <div class="ekb-doc-head">
                       <div>
-                        <strong>#${idx + 1} [${escapeHtml(h.shortId)}] ${escapeHtml(h.title)}</strong>
+                        <button type="button" class="ekb-doc-title-btn" data-open-doc="${escapeHtml(h.docId)}">
+                          #${idx + 1} [${escapeHtml(h.shortId)}] ${escapeHtml(h.title)}
+                        </button>
                         <span class="ekb-pill ekb-pill-muted" style="margin-left:6px">${escapeHtml(h.kbName)}</span>
+                        <span class="ekb-tag" style="margin-left:4px">v${h.version || 1}</span>
                       </div>
                       <div class="ekb-row">
                         <div class="ekb-score-bar"><div class="ekb-score-fill" style="width:${Math.round(Math.min(1, h.score) * 100)}%"></div></div>
@@ -712,7 +912,8 @@ export async function mount(root, api) {
                       </div>
                     </div>
                     <div class="ekb-tags" style="margin:6px 0">
-                      <span class="ekb-tag">关键词 ${(h.keywordScore * 100).toFixed(0)}%</span>
+                      ${h.bm25Score > 0 ? `<span class="ekb-tag">BM25 ${(h.bm25Score * 100).toFixed(0)}%</span>` : ""}
+                      <span class="ekb-tag">索引 ${(h.keywordScore * 100).toFixed(0)}%</span>
                       ${h.vectorScore > 0 ? `<span class="ekb-tag">向量 ${(h.vectorScore * 100).toFixed(0)}%</span>` : ""}
                       ${h.rerankScore !== null ? `<span class="ekb-tag">重排 ${(h.rerankScore * 100).toFixed(0)}%</span>` : ""}
                       ${h.reasons.map((r) => `<span class="ekb-pill ekb-pill-teal">${escapeHtml(r)}</span>`).join("")}
@@ -729,6 +930,49 @@ export async function mount(root, api) {
           </div>
         `
             : ""
+        }
+      </div>
+
+      <div class="ekb-card" style="margin-top:16px">
+        <div class="ekb-card-header">
+          <div>
+            <h2 class="ekb-card-title">${escapeHtml(t("gaps.title"))} (${openGaps.length})</h2>
+            <div class="ekb-hint">${escapeHtml(t("gaps.subtitle"))}</div>
+          </div>
+          ${
+            openGaps.length > 0
+              ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-danger" data-action="clear-open-gaps">清空待补齐缺口</button>`
+              : ""
+          }
+        </div>
+        ${
+          openGaps.length === 0
+            ? `<div class="ekb-empty" style="padding:22px">${escapeHtml(t("gaps.empty"))}</div>`
+            : `
+          <div class="ekb-doc-list">
+            ${openGaps
+              .map(
+                (gap) => `
+              <div class="ekb-gap-card">
+                <div>
+                  <div class="ekb-gap-query">${escapeHtml(gap.query)}</div>
+                  <div class="ekb-hint">
+                    未命中 <strong>×${gap.missCount}</strong>
+                    · 最高分 ${(gap.bestScore * 100).toFixed(0)}%
+                    · 最近 ${escapeHtml(formatRelativeTime(gap.lastSeenAt, state.locale))}
+                  </div>
+                </div>
+                <div class="ekb-row">
+                  <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-gap-fill="${escapeHtml(gap.id)}">+ ${escapeHtml(t("gaps.fill"))}</button>
+                  <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-gap-assist="${escapeHtml(gap.id)}">✦ ${escapeHtml(t("gaps.assist"))}</button>
+                  <button type="button" class="ekb-btn ekb-btn-sm" data-gap-dismiss="${escapeHtml(gap.id)}">${escapeHtml(t("gaps.dismiss"))}</button>
+                </div>
+              </div>
+            `,
+              )
+              .join("")}
+          </div>
+        `
         }
       </div>
     `;
@@ -937,13 +1181,30 @@ export async function mount(root, api) {
               .map(
                 (tool) => `
               <div style="padding:7px 9px;border:1px solid var(--ekb-border);border-radius:8px">
-                <code><strong>${escapeHtml(tool.name)}</strong></code>
-                <div class="ekb-hint">${escapeHtml(tool.description)}</div>
+                <div class="ekb-row" style="justify-content:space-between">
+                  <code><strong>${escapeHtml(tool.name)}</strong></code>
+                  <span class="ekb-pill ${tool.readOnly ? "ekb-pill-green" : "ekb-pill-amber"}">${tool.readOnly ? "Read-Only" : "Write"}</span>
+                </div>
+                <div class="ekb-hint" style="margin-top:3px">${escapeHtml(tool.description)}</div>
               </div>
             `,
               )
               .join("")}
           </div>
+
+          <h3 class="ekb-card-title" style="margin:16px 0 8px">轻量直调 HTTP 查询端点（无需 MCP 握手）</h3>
+          ${(() => {
+            const qUrl = mcp.queryUrl || `http://127.0.0.1:${settings.mcpPort}/query`;
+            const authLine = settings.hasToken ? ' -H "Authorization: Bearer <YOUR_MCP_TOKEN>"' : "";
+            const curlCmd = `curl -sS -X POST ${qUrl}${authLine} -H "Content-Type: application/json" -d '{"query":"支付回调验签","topK":5}'`;
+            return `
+              <pre class="ekb-code">${escapeHtml(curlCmd)}</pre>
+              <div class="ekb-row" style="margin-top:8px;justify-content:space-between">
+                <span class="ekb-hint">同样支持 <code>POST /query/room/&lt;roomId&gt;</code> 与 <code>POST /query/kb/&lt;slug&gt;</code></span>
+                <button type="button" class="ekb-btn ekb-btn-sm" data-copy-text="${escapeHtml(curlCmd)}">复制 curl</button>
+              </div>
+            `;
+          })()}
         </section>
       </div>
     `;
@@ -956,6 +1217,27 @@ export async function mount(root, api) {
     const isText = [".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html"].includes(
       String(doc.ext || "").toLowerCase(),
     ) || doc.sourceType === "note";
+    const rel = state.detailRelated || { outgoing: [], backlinks: [], related: [] };
+    const totalLinks = rel.outgoing.length + rel.backlinks.length + rel.related.length;
+    const revs = state.detailRevisions || [];
+
+    const renderGraphList = (items, emptyMsg) =>
+      items.length === 0
+        ? `<div class="ekb-hint">${escapeHtml(emptyMsg)}</div>`
+        : `<div class="ekb-doc-list">${items
+            .map(
+              (item) => `
+            <button type="button" class="ekb-graph-link" data-jump-doc="${escapeHtml(item.docId)}">
+              <div class="ekb-row" style="justify-content:space-between;width:100%">
+                <strong>[${escapeHtml(item.shortId)}] ${escapeHtml(item.title)}</strong>
+                <span class="ekb-pill ekb-pill-muted">${escapeHtml(item.kbName || item.relation)}</span>
+              </div>
+              ${item.summary ? `<div class="ekb-hint">${escapeHtml(item.summary)}</div>` : ""}
+              ${item.sharedTags?.length ? `<div class="ekb-tags">${item.sharedTags.map((tg) => `<span class="ekb-tag">#${escapeHtml(tg)}</span>`).join("")}</div>` : ""}
+            </button>
+          `,
+            )
+            .join("")}</div>`;
 
     return `
       <div class="ekb-drawer-backdrop" data-close-drawer="detail">
@@ -963,15 +1245,21 @@ export async function mount(root, api) {
           <div class="ekb-drawer-head">
             <div>
               <strong>[${escapeHtml(doc.shortId)}] ${escapeHtml(doc.title)}</strong>
-              <div class="ekb-hint">${escapeHtml(doc.sourceType)} · ${escapeHtml(doc.parseMode)} · ${escapeHtml(t(`status.${doc.status}`))}</div>
+              <div class="ekb-hint">
+                v${doc.version || 1} · ${escapeHtml(doc.sourceType)} · ${escapeHtml(doc.parseMode)} · ${escapeHtml(t(`status.${doc.status}`))}
+                ${doc.hitCount > 0 ? ` · 命中 ${doc.hitCount}` : ""}
+                ${doc.helpfulCount > 0 || doc.outdatedCount > 0 ? ` · 👍 ${doc.helpfulCount} / ⚠ ${doc.outdatedCount}` : ""}
+              </div>
             </div>
             <button type="button" class="ekb-btn ekb-btn-sm" data-close-drawer="detail">关闭</button>
           </div>
           <div class="ekb-drawer-body">
             <div class="ekb-subtabs">
-              <button type="button" class="ekb-subtab ${state.detailSubtab === "edit" ? "active" : ""}" data-detail-subtab="edit">索引卡编辑</button>
-              <button type="button" class="ekb-subtab ${state.detailSubtab === "markdown" ? "active" : ""}" data-detail-subtab="markdown">.index.md 索引文件</button>
-              <button type="button" class="ekb-subtab ${state.detailSubtab === "segments" ? "active" : ""}" data-detail-subtab="segments">分段与原文 (${doc.segments?.length || 0})</button>
+              <button type="button" class="ekb-subtab ${state.detailSubtab === "edit" ? "active" : ""}" data-detail-subtab="edit">${escapeHtml(t("detail.tab.edit"))}</button>
+              <button type="button" class="ekb-subtab ${state.detailSubtab === "related" ? "active" : ""}" data-detail-subtab="related">${escapeHtml(t("detail.tab.related"))} (${totalLinks})</button>
+              <button type="button" class="ekb-subtab ${state.detailSubtab === "revisions" ? "active" : ""}" data-detail-subtab="revisions">${escapeHtml(t("detail.tab.revisions"))} (${revs.length})</button>
+              <button type="button" class="ekb-subtab ${state.detailSubtab === "markdown" ? "active" : ""}" data-detail-subtab="markdown">${escapeHtml(t("detail.tab.markdown"))}</button>
+              <button type="button" class="ekb-subtab ${state.detailSubtab === "segments" ? "active" : ""}" data-detail-subtab="segments">${escapeHtml(t("detail.tab.segments"))} (${doc.segments?.length || 0})</button>
             </div>
 
             ${
@@ -1003,13 +1291,65 @@ export async function mount(root, api) {
                   <input class="ekb-input" name="tagsText" value="${escapeHtml((doc.tags || []).join(", "))}" />
                 </div>
                 <div class="ekb-field">
-                  <label class="ekb-label">使用备注 / 笔记正文</label>
+                  <label class="ekb-label">使用备注 / 笔记正文 <span class="ekb-hint">支持 <code>[[doc-xxxxxx]]</code> 或 <code>[[标题]]</code> 建立知识互链</span></label>
                   <textarea class="ekb-textarea" name="notes" rows="4">${escapeHtml(doc.notes)}</textarea>
                 </div>
               </form>
             `
-                : state.detailSubtab === "markdown"
+                : state.detailSubtab === "related"
                   ? `
+              <div class="ekb-banner ekb-banner-info">
+                <span>在摘要或备注中写入 <code>[[doc-xxxxxx]]</code> 或 <code>[[目标标题]]</code> 即可建立双向知识图谱互链。</span>
+              </div>
+              <div class="ekb-graph-group" data-graph-section="outgoing">
+                <h4 class="ekb-graph-group-title">↗ 正向引用（Outgoing Wikilinks · ${rel.outgoing.length}）</h4>
+                ${renderGraphList(rel.outgoing, "当前索引卡尚未通过 [[...]] 引用其他索引卡")}
+              </div>
+              <div class="ekb-graph-group" data-graph-section="backlinks">
+                <h4 class="ekb-graph-group-title">↙ 反向链接（Backlinks · ${rel.backlinks.length}）</h4>
+                ${renderGraphList(rel.backlinks, "暂未发现其他索引卡反向链接到本卡")}
+              </div>
+              <div class="ekb-graph-group" data-graph-section="related">
+                <h4 class="ekb-graph-group-title">✦ 自动发现的相关索引卡（共同标签 / 主题 · ${rel.related.length}）</h4>
+                ${renderGraphList(rel.related, "暂未发现共同标签或相似主题的相关卡片")}
+              </div>
+            `
+                  : state.detailSubtab === "revisions"
+                    ? `
+              <div class="ekb-banner ekb-banner-info">
+                <span>当前版本 <strong>v${doc.version || 1}</strong> · 每次更新自动留存最近 20 版快照，支持一键无损回滚。</span>
+              </div>
+              ${
+                revs.length === 0
+                  ? `<div class="ekb-empty" style="padding:24px">暂无历史快照（编辑保存本卡后会自动生成上一版本快照）</div>`
+                  : `
+                <div class="ekb-doc-list">
+                  ${revs
+                    .map(
+                      (rev) => `
+                    <div class="ekb-rev-item">
+                      <div class="ekb-row" style="justify-content:space-between">
+                        <div>
+                          <span class="ekb-pill ekb-pill-indigo">v${rev.version}</span>
+                          <strong style="margin-left:6px">${escapeHtml(rev.snapshot?.title || doc.title)}</strong>
+                        </div>
+                        <button type="button" class="ekb-btn ekb-btn-sm" data-restore-rev="${escapeHtml(rev.id)}" data-doc-id="${escapeHtml(doc.id)}">恢复此版本</button>
+                      </div>
+                      <div class="ekb-hint">
+                        修改者：${escapeHtml(rev.actor)} · ${escapeHtml(formatRelativeTime(rev.createdAt, state.locale))}
+                        ${rev.note ? ` · 备注：${escapeHtml(rev.note)}` : ""}
+                      </div>
+                      ${rev.snapshot?.summary ? `<div class="ekb-doc-summary">${escapeHtml(rev.snapshot.summary)}</div>` : ""}
+                    </div>
+                  `,
+                    )
+                    .join("")}
+                </div>
+              `
+              }
+            `
+                    : state.detailSubtab === "markdown"
+                      ? `
               <div class="ekb-field">
                 <label class="ekb-label">本地索引镜像路径</label>
                 <div class="ekb-doc-path">${escapeHtml(state.detailIndexPath || "已关闭镜像生成")}</div>
@@ -1019,7 +1359,7 @@ export async function mount(root, api) {
                 <button type="button" class="ekb-btn ekb-btn-sm" data-copy-text="${escapeHtml(state.detailIndexMd)}">复制 .index.md</button>
               </div>
             `
-                  : `
+                      : `
               <div class="ekb-row" style="margin-bottom:12px">
                 <button type="button" class="ekb-btn ekb-btn-sm" data-action="preview-doc-excerpt" data-doc-id="${escapeHtml(doc.id)}">模拟 Agent 读取原文 (kb_read_content)</button>
                 ${isText ? `<button type="button" class="ekb-btn ekb-btn-sm" data-action="build-doc-chunks" data-doc-id="${escapeHtml(doc.id)}">智能分段 (Markdown/文本)</button>` : ""}
@@ -1089,6 +1429,17 @@ export async function mount(root, api) {
               <button type="button" class="ekb-subtab ${state.importMode === "quick" ? "active" : ""}" data-import-mode="quick">快速新建索引（零解析）</button>
               <button type="button" class="ekb-subtab ${state.importMode === "assist" ? "active" : ""}" data-import-mode="assist">✦ CodexHost 会话协助导入</button>
             </div>
+
+            ${
+              (state.importMode === "quick" && q.resolveGapId) || (state.importMode === "assist" && state.assistResolveGapId)
+                ? `
+              <div class="ekb-banner ekb-banner-info">
+                <span>正在补齐知识缺口：<strong>${escapeHtml(state.importMode === "quick" ? q.resolveGapQuery : state.assistResolveGapQuery)}</strong>（保存后自动关闭该缺口）</span>
+                <button type="button" class="ekb-btn ekb-btn-sm" data-action="unlink-import-gap">取消关联</button>
+              </div>
+            `
+                : ""
+            }
 
             ${
               state.importMode === "quick"
@@ -1445,6 +1796,45 @@ export async function mount(root, api) {
         } else if (act === "toggle-new-kb") {
           state.showNewKbForm = !state.showNewKbForm;
           render();
+        } else if (act === "toggle-edit-kb") {
+          const kbId = el.getAttribute("data-kb-id");
+          state.editingKbId = state.editingKbId === kbId || !kbId ? null : kbId;
+          state.importKbJsonOpen = false;
+          render();
+        } else if (act === "toggle-import-kb") {
+          state.importKbJsonOpen = !state.importKbJsonOpen;
+          state.editingKbId = null;
+          render();
+        } else if (act === "export-kb") {
+          const kbId = el.getAttribute("data-kb-id");
+          try {
+            const payload = await invoke("kb.export", { kbId });
+            const fname = `${payload.knowledgeBase?.slug || "external-brain"}-backup.json`;
+            const ok = downloadJsonFile(fname, payload);
+            if (ok) {
+              showToast(`已导出 ${payload.documents?.length || 0} 条索引卡至 ${fname}`);
+            } else {
+              await copyToClipboard(JSON.stringify(payload, null, 2));
+              showToast("已复制知识库 JSON 备份到剪贴板");
+            }
+          } catch (err) {
+            setError(err);
+          }
+        } else if (act === "unlink-import-gap") {
+          state.quickDraft.resolveGapId = "";
+          state.quickDraft.resolveGapQuery = "";
+          state.assistResolveGapId = "";
+          state.assistResolveGapQuery = "";
+          render();
+        } else if (act === "clear-open-gaps") {
+          if (el.dataset.confirmed !== "1") {
+            el.dataset.confirmed = "1";
+            el.textContent = "确认清空?";
+            return;
+          }
+          await invoke("gaps.clear", { status: "open" });
+          await refreshOverview({ reloadDocs: false });
+          showToast("已清空待补齐知识缺口");
         } else if (act === "check-health") {
           const kbId = el.getAttribute("data-kb-id");
           const res = await invoke("doc.checkHealth", { kbId });
@@ -1595,6 +1985,7 @@ export async function mount(root, api) {
           try {
             const res = await invoke("doc.createBatch", {
               defaultKbId: state.quickDraft.kbId || state.selectedKbId,
+              resolveGapId: state.assistResolveGapId || undefined,
               entries: chosen.map((e) => ({
                 title: e.title,
                 filePath: e.filePath,
@@ -1613,6 +2004,8 @@ export async function mount(root, api) {
             state.assistFiles = [];
             state.assistDraftEntries = [];
             state.assistJob = null;
+            state.assistResolveGapId = "";
+            state.assistResolveGapQuery = "";
             await refreshOverview();
             showToast(`已成功批量新建 ${res.createdCount} 条外脑索引`);
           } catch (err) {
@@ -1693,9 +2086,79 @@ export async function mount(root, api) {
     root.querySelectorAll("[data-open-doc]").forEach((btn) => {
       btn.addEventListener("click", () => void openDetailDrawer(btn.getAttribute("data-open-doc"), "edit"));
     });
+    root.querySelectorAll("[data-open-doc-related]").forEach((btn) => {
+      btn.addEventListener("click", () => void openDetailDrawer(btn.getAttribute("data-open-doc-related"), "related"));
+    });
     root.querySelectorAll("[data-open-doc-md]").forEach((btn) => {
       btn.addEventListener("click", () => void openDetailDrawer(btn.getAttribute("data-open-doc-md"), "markdown"));
     });
+    root.querySelectorAll("[data-jump-doc]").forEach((btn) => {
+      btn.addEventListener("click", () => void openDetailDrawer(btn.getAttribute("data-jump-doc"), "edit"));
+    });
+    root.querySelectorAll("[data-restore-rev]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const revId = btn.getAttribute("data-restore-rev");
+        const docId = btn.getAttribute("data-doc-id");
+        try {
+          await invoke("doc.restoreRevision", { docId, revisionId: revId });
+          await openDetailDrawer(docId, "revisions");
+          await refreshOverview({ reloadDocs: true });
+          showToast("已恢复历史版本并生成新快照");
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
+    // Knowledge gap radar actions
+    root.querySelectorAll("[data-gap-fill]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const gapId = btn.getAttribute("data-gap-fill");
+        const gap = (state.overview?.openGaps || []).find((g) => g.id === gapId);
+        if (gap) openImportForGap(gap, "quick");
+      });
+    });
+    root.querySelectorAll("[data-gap-assist]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const gapId = btn.getAttribute("data-gap-assist");
+        const gap = (state.overview?.openGaps || []).find((g) => g.id === gapId);
+        if (gap) openImportForGap(gap, "assist");
+      });
+    });
+    root.querySelectorAll("[data-gap-dismiss]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const gapId = btn.getAttribute("data-gap-dismiss");
+        try {
+          await invoke("gaps.dismiss", { gapId });
+          await refreshOverview({ reloadDocs: false });
+          showToast("已忽略该知识缺口");
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
+    // Import JSON backup file picker
+    const importJsonFile = root.querySelector("[data-import-json-file]");
+    if (importJsonFile) {
+      importJsonFile.addEventListener("change", async () => {
+        const file = importJsonFile.files?.[0];
+        if (!file) return;
+        try {
+          state.importKbJsonText = await readFileAsText(file);
+          render();
+          showToast(`已读取备份文件：${file.name}`);
+        } catch (err) {
+          setError(err);
+        }
+      });
+    }
+    const importJsonTextEl = root.querySelector("[data-import-json-text]");
+    if (importJsonTextEl) {
+      importJsonTextEl.addEventListener("input", () => {
+        state.importKbJsonText = importJsonTextEl.value;
+      });
+    }
     root.querySelectorAll("[data-toggle-doc]").forEach((cb) => {
       cb.addEventListener("change", async () => {
         await invoke("doc.update", { docId: cb.getAttribute("data-toggle-doc"), enabled: cb.checked });
@@ -1917,12 +2380,43 @@ export async function mount(root, api) {
               name: fd.get("name"),
               scope: fd.get("scope"),
               description: fd.get("description"),
+              agentContext: fd.get("agentContext"),
               allowAgentWrite: fd.get("allowAgentWrite") === "on",
             });
             state.showNewKbForm = false;
             state.selectedKbId = kb.id;
             await refreshOverview();
             showToast(`已创建知识库：${kb.name}`);
+          } else if (kind === "update-kb") {
+            const kbId = String(fd.get("kbId") || state.selectedKbId);
+            await invoke("kb.update", {
+              kbId,
+              name: String(fd.get("name") || "").trim(),
+              scope: String(fd.get("scope") || "shared"),
+              description: String(fd.get("description") || ""),
+              agentContext: String(fd.get("agentContext") || ""),
+              keywordWeight: Number(fd.get("keywordWeight") || 0.45),
+              defaultMinScore: Number(fd.get("defaultMinScore") || 0.05),
+              allowAgentWrite: fd.get("allowAgentWrite") === "on",
+            });
+            state.editingKbId = null;
+            await refreshOverview();
+            showToast("知识库设置与 Agent 上下文已保存");
+          } else if (kind === "import-kb-json") {
+            const rawJson = String(fd.get("jsonText") || state.importKbJsonText || "").trim();
+            if (!rawJson) throw new Error("请先粘贴或选择导出的 JSON 备份");
+            const targetMode = String(fd.get("targetMode") || "current");
+            state.importKbJsonTarget = targetMode;
+            const res = await invoke("kb.import", {
+              kbId: targetMode === "current" ? state.selectedKbId : null,
+              payload: rawJson,
+              dedupe: fd.get("dedupe") === "on",
+            });
+            state.importKbJsonOpen = false;
+            state.importKbJsonText = "";
+            if (res.kbId) state.selectedKbId = res.kbId;
+            await refreshOverview();
+            showToast(`导入完成：新增 ${res.importedCount} 条，去重跳过 ${res.skippedCount} 条`);
           } else if (kind === "create-doc-quick") {
             const kbId = String(fd.get("kbId") || state.selectedKbId);
             await invoke("doc.create", {
@@ -1937,6 +2431,7 @@ export async function mount(root, api) {
               problems: String(fd.get("problemsText") || "").split(/\r?\n/u).map((s) => s.trim()).filter(Boolean),
               tags: String(fd.get("tagsText") || "").split(/[,，]/u).map((s) => s.trim()).filter(Boolean),
               notes: String(fd.get("notes") || ""),
+              resolveGapId: state.quickDraft.resolveGapId || undefined,
               autoEmbed: Boolean(state.overview?.defaultEmbedding),
             });
             state.importOpen = false;
@@ -1952,6 +2447,8 @@ export async function mount(root, api) {
               problemsText: "",
               tagsText: "",
               notes: "",
+              resolveGapId: "",
+              resolveGapQuery: "",
             };
             state.selectedKbId = kbId;
             await refreshOverview();
@@ -1971,8 +2468,10 @@ export async function mount(root, api) {
             state.detailDoc = res.document;
             const fresh = await invoke("doc.get", { docId: res.document.id });
             state.detailIndexMd = fresh.indexMarkdown || "";
+            state.detailRevisions = fresh.revisions || [];
+            state.detailRelated = fresh.related || null;
             await refreshOverview();
-            showToast("索引卡已更新并同步 .index.md");
+            showToast(`索引卡已更新至 v${res.document.version || 1} 并同步 .index.md`);
           } else if (kind === "hit-test") {
             const [scopeType, scopeId] = String(fd.get("scopeTarget") || "all:").split(":");
             state.hitScopeType = scopeType || "all";
@@ -1980,16 +2479,34 @@ export async function mount(root, api) {
             state.hitMode = String(fd.get("mode") || "auto");
             state.hitTopK = Number(fd.get("topK") || 6);
             state.hitUseRerank = fd.get("useRerank") === "on";
+            state.hitRecordGaps = fd.get("recordGaps") === "on";
             state.hitQuery = String(fd.get("query") || "").trim();
+            state.hitIntent = String(fd.get("intent") || "").trim();
+            state.hitTagsText = String(fd.get("tags") || "").trim();
+            state.hitExt = String(fd.get("ext") || "").trim();
+            state.hitMinScore = String(fd.get("minScore") ?? "0.05");
+            const tagsArr = state.hitTagsText
+              .split(/[,，]/u)
+              .map((s) => s.trim())
+              .filter(Boolean);
             state.hitResult = await invoke("search.hitTest", {
               query: state.hitQuery,
               roomId: state.hitScopeType === "room" ? state.hitScopeId : undefined,
               kbId: state.hitScopeType === "kb" ? state.hitScopeId : undefined,
               mode: state.hitMode,
               topK: state.hitTopK,
+              minScore: Number(state.hitMinScore || 0.05),
               useRerank: state.hitUseRerank,
+              intent: state.hitIntent,
+              tags: tagsArr,
+              ext: state.hitExt,
+              recordGaps: state.hitRecordGaps,
             });
-            render();
+            if (state.hitResult?.gapRecorded) {
+              await refreshOverview({ reloadDocs: false });
+            } else {
+              render();
+            }
           } else if (kind === "save-model") {
             const payload = {
               id: String(fd.get("id") || "") || undefined,
@@ -2035,6 +2552,35 @@ export async function mount(root, api) {
     });
   }
 
+  // Keyboard shortcuts: "/" focuses search input, "Escape" closes active drawers
+  const ownerDoc = root.ownerDocument || document;
+  const onKeyDown = (e) => {
+    if (disposed) return;
+    if (e.key === "Escape") {
+      if (state.detailDoc || state.importOpen) {
+        state.detailDoc = null;
+        state.importOpen = false;
+        render();
+      }
+      return;
+    }
+    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const active = ownerDoc.activeElement;
+      const tag = active?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active?.isContentEditable) {
+        return;
+      }
+      const target =
+        root.querySelector("[data-doc-search]") ||
+        root.querySelector("form[data-form='hit-test'] input[name='query']");
+      if (target) {
+        e.preventDefault();
+        target.focus();
+      }
+    }
+  };
+  ownerDoc.addEventListener("keydown", onKeyDown);
+
   // Subscribe to host locale / theme updates
   const stopLocale = api.onLocaleChange?.((next) => {
     state.locale = next || "zh-CN";
@@ -2050,6 +2596,7 @@ export async function mount(root, api) {
 
   return () => {
     disposed = true;
+    ownerDoc.removeEventListener("keydown", onKeyDown);
     stopAssistPolling();
     if (toastTimer) clearTimeout(toastTimer);
     stopLocale?.();

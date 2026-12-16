@@ -31,17 +31,19 @@ export function formatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function formatRelativeTime(iso) {
+export function formatRelativeTime(iso, locale = "zh-CN") {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";
+  const isZh = String(locale || "zh-CN").toLowerCase().startsWith("zh");
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
+  if (diffSec < 60) return isZh ? "刚刚" : "just now";
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return isZh ? `${diffMin} 分钟前` : `${diffMin}m ago`;
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} 小时前`;
-  return `${Math.floor(diffHour / 24)} 天前`;
+  if (diffHour < 24) return isZh ? `${diffHour} 小时前` : `${diffHour}h ago`;
+  const days = Math.floor(diffHour / 24);
+  return isZh ? `${days} 天前` : `${days}d ago`;
 }
 
 export async function copyToClipboard(text) {
@@ -98,11 +100,11 @@ export function buildGroupBrainProtocol({ roomId = "", roomTitle = "" } = {}) {
   return [
     "## 外脑知识库协作规范（External Brain MCP）",
     `1. ${scopeHint}`,
-    "2. 遇到规范、架构、历史资料、PDF 手册或项目背景问题时，先调用 `kb_search(query)` 查询外脑索引卡，必要时用 `kb_list()` 查看已挂载的知识库。",
-    "3. 命中后按需调用 `kb_get_doc_index(doc)` 查看完整章节/页码大纲与真实本地路径：",
-    "   - 若为 Markdown/纯文本，可调用 `kb_read_content(doc, heading/startLine)` 按章节局部读取；",
+    "2. 遇到规范、架构、历史资料、PDF 手册或项目背景问题时，先调用 `kb_search(query, intent/tags)` 查询外脑索引卡（注意查看返回的知识库 Context 指引），必要时用 `kb_list()` 查看已挂载的知识库。",
+    "3. 命中多张卡片时优先用 `kb_batch_get(docs)` 一次批量读取，或调 `kb_get_doc_index(doc)` 查看完整章节/页码大纲、关联卡片（`[[wikilinks]]` / 反向链接）与真实本地路径：",
+    "   - 若为 Markdown/纯文本，可调用 `kb_read_content(doc, heading/startLine)` 获取带行号的局部正文；",
     "   - 若为未解析的 PDF/二进制原件，直接用自身文件/PDF 阅读能力打开返回的 `filePath` 并参考页码提示定位。",
-    "4. 讨论中若新产出重要文档路径或资料结论，可调用 `kb_upsert_index(...)` 将其以索引卡形式沉淀回外脑。",
+    "4. 讨论中若新产出重要文档路径、结论或补齐了 `kb_get_gaps()` 里的知识缺口，可调用 `kb_upsert_index(...)` 沉淀回外脑（支持 `[[doc-xxxxxx]]` 互链，自动防重并保留修订历史）。",
   ].join("\n");
 }
 

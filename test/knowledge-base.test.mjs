@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -462,7 +462,12 @@ test("Standalone MCP Server: Streamable HTTP, room/kb isolation, threadId resolu
     assert.equal(initRes.json.result.serverInfo.name, "codexhost-group-knowledge-base");
 
     const toolsRes = await rpc("/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
-    assert.equal(toolsRes.json.result.tools.length, 7);
+    assert.equal(toolsRes.json.result.tools.length, 9);
+    const searchTool = toolsRes.json.result.tools.find((t) => t.name === "kb_search");
+    const upsertTool = toolsRes.json.result.tools.find((t) => t.name === "kb_upsert_index");
+    assert.equal(searchTool?.annotations?.readOnlyHint, true);
+    assert.equal(searchTool?.annotations?.destructiveHint, false);
+    assert.equal(upsertTool?.annotations?.readOnlyHint, false);
 
     // 3. Auto-resolve room by threadId and verify mounted KBs exclude unmounted privateKb
     const listRes = await rpc("/mcp", {
@@ -558,6 +563,328 @@ test("Backend activate lifecycle: hot port switch & clean disposal", async () =>
     const switched = await handlers.get("settings.apply")({ mcpPort: 39812, mcpToken: "tok123" });
     assert.equal(switched.mcp.port, 39812);
     assert.equal(switched.mcp.hasToken, true);
+  } finally {
+    await dispose();
+    await env.cleanup();
+  }
+});
+
+test("v1.1.0 Retrieval: FTS5 BM25 ranking, metadata filters (tags/ext), intent disambiguation & KB agentContext", async () => {
+  const env = await createTempEnv();
+  try {
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = await store.createKnowledgeBase({
+      name: "平台架构规范库",
+      scope: "shared",
+      agentContext: "所有架构评审以本库最新版本号为准，优先引用 PDF 页码。",
+      keywordWeight: 0.6,
+      defaultMinScore: 0.05,
+    });
+
+    const pdfDoc = await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "file_ref",
+      filePath: path.join(env.docsDir, "gateway.pdf"),
+      ext: ".pdf",
+      title: "网关限流与鉴权规范",
+      summary: "讲解网关限流阈值、令牌桶配置与签名校验。",
+      tags: ["gateway", "backend"],
+    });
+    const mdDoc = await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "file_ref",
+      filePath: path.join(env.docsDir, "frontend-auth.md"),
+      ext: ".md",
+      title: "前端网关登录页设计",
+      summary: "前端单点登录页面与网关跳转路由说明。",
+      tags: ["frontend", "ui"],
+    });
+
+    // Metadata filter: ext=.pdf excludes mdDoc
+    const pdfOnly = await searchKnowledgeBases(store, {
+      query: "网关",
+      kbIds: [kb.id],
+      ext: ".pdf",
+    });
+    assert.equal(pdfOnly.hits.length, 1);
+    assert.equal(pdfOnly.hits[0].docId, pdfDoc.id);
+    assert.equal(pdfOnly.kbContexts.length, 1);
+    assert.match(pdfOnly.kbContexts[0].context, /最新版本号/u);
+
+    // Metadata filter: tags=["frontend"] matches only mdDoc
+    const tagFiltered = await searchKnowledgeBases(store, {
+      query: "网关",
+      kbIds: [kb.id],
+      tags: ["frontend"],
+    });
+    assert.equal(tagFiltered.hits.length, 1);
+    assert.equal(tagFiltered.hits[0].docId, mdDoc.id);
+
+    // Intent disambiguation boosts matching domain on 2-char CJK query
+    const intentRes = await searchKnowledgeBases(store, {
+      query: "网关",
+      kbIds: [kb.id],
+      intent: "后端令牌桶限流与签名校验",
+    });
+    assert.equal(intentRes.hits[0].docId, pdfDoc.id);
+    assert.ok(intentRes.hits[0].reasons.includes("intent"));
+
+    // FTS5 trigram BM25 scoring activates on >=3-char queries
+    const bm25Res = await searchKnowledgeBases(store, {
+      query: "网关限流",
+      kbIds: [kb.id],
+    });
+    assert.equal(bm25Res.hits[0].docId, pdfDoc.id);
+    assert.ok(bm25Res.hits[0].bm25Score > 0);
+    assert.ok(bm25Res.hits[0].reasons.includes("bm25"));
+
+    store.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("v1.1.0 Graph, Revisions & Backup: [[wikilinks]] backlinks, version rollback & portable JSON export/import", async () => {
+  const env = await createTempEnv();
+  try {
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = store.listKnowledgeBases()[0];
+
+    const docA = await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "note",
+      title: "部署架构总览",
+      summary: "第一版摘要",
+      tags: ["devops", "k8s"],
+      notes: "基础部署文档。",
+    });
+    const docB = await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "note",
+      title: "故障回滚手册",
+      summary: "线上回滚步骤",
+      tags: ["devops", "oncall"],
+      notes: `回滚前先阅读 [[${docA.shortId}]] 并核对发布清单。`,
+    });
+
+    // Update docA twice to create revisions and add outgoing link to docB
+    await store.updateDocumentIndex(docA.id, {
+      summary: "第二版摘要：已补充灰度策略",
+      notes: `详见 [[${docB.shortId}]] 的回滚步骤。`,
+      actor: "@architect",
+      revisionNote: "补充回滚互链",
+    });
+    const updatedA = store.getDocument(docA.id);
+    assert.equal(updatedA.version, 2);
+    assert.ok(updatedA.links.includes(docB.shortId));
+
+    // Verify bidirectional link graph
+    const graphA = store.getRelatedDocuments(docA.id, { kbIds: [kb.id] });
+    assert.ok(graphA.outgoing.some((x) => x.docId === docB.id));
+    assert.ok(graphA.backlinks.some((x) => x.docId === docB.id));
+    assert.ok(graphA.related.some((x) => x.docId === docB.id && x.sharedTags.includes("devops")));
+
+    // Verify revision history & restore to v1
+    const revs = store.listDocumentRevisions(docA.id);
+    assert.equal(revs.length, 1);
+    assert.equal(revs[0].version, 1);
+    const restored = await store.restoreDocumentRevision(docA.id, revs[0].id, { actor: "human" });
+    assert.equal(restored.version, 3);
+    assert.equal(restored.summary, "第一版摘要");
+    assert.equal(store.listDocumentRevisions(docA.id).length, 2);
+
+    // Portable JSON export (no secrets) & import with deduplication
+    const exported = store.exportKnowledgeBaseJson(kb.id);
+    assert.equal(exported.format, "codexhost-external-brain-kb-v1");
+    assert.equal(exported.documents.length, 2);
+    assert.ok(!JSON.stringify(exported).includes("apiKey"));
+
+    // Import into same KB skips duplicates
+    const dupImport = await store.importKnowledgeBaseJson({ kbId: kb.id, payload: exported, dedupe: true });
+    assert.equal(dupImport.importedCount, 0);
+    assert.equal(dupImport.skippedCount, 2);
+
+    // Import as new KB creates fresh documents
+    const newKbImport = await store.importKnowledgeBaseJson({ kbId: null, payload: exported, dedupe: true });
+    assert.equal(newKbImport.importedCount, 2);
+    assert.equal(newKbImport.skippedCount, 0);
+
+    store.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("v1.1.0 MCP & HTTP /query: batch_get, line numbers, duplicate guard, gap lifecycle & direct query endpoint", async () => {
+  const env = await createTempEnv();
+  const roomId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  await writeFile(
+    path.join(env.groupsDir, `${roomId}.json`),
+    JSON.stringify({
+      roomId,
+      title: "运维值班群",
+      members: [{ memberId: "m1", handle: "sre", displayName: "SRE", threadId: "thr-sre-1", status: "active" }],
+    }),
+  );
+
+  const store = await new KnowledgeBaseStore(env.extDataDir).init();
+  const kb = await store.createKnowledgeBase({
+    name: "值班手册外脑",
+    scope: "shared",
+    agentContext: "紧急故障处理请先执行止损步骤。",
+    allowAgentWrite: true,
+  });
+  store.setRoomBinding(roomId, kb.id, { enabled: true });
+
+  const mdPath = path.join(env.docsDir, "oncall.md");
+  await writeFile(mdPath, "# 值班指南\n第2行内容\n第3行关键阈值 99.9%\n第4行结尾\n");
+
+  const doc1 = await store.createDocumentIndex({
+    kbId: kb.id,
+    sourceType: "file_ref",
+    filePath: mdPath,
+    title: "线上值班止损指南",
+    summary: "介绍 P0 告警响应流程。",
+    tags: ["oncall"],
+  });
+  const doc2 = await store.createDocumentIndex({
+    kbId: kb.id,
+    sourceType: "note",
+    title: "告警升级联系人表",
+    summary: "核心值班电话与升级路径。",
+    tags: ["oncall"],
+    notes: "详见值班表。",
+  });
+
+  const mcp = new McpKnowledgeServer({ store, hostDataDir: env.hostDataDir });
+  const status = await mcp.start({ port: 0, token: "" });
+
+  async function mcpCall(urlPath, method, params) {
+    const res = await fetch(`http://127.0.0.1:${status.port}${urlPath}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return { status: res.status, json: await res.json() };
+  }
+
+  try {
+    // 1. kb_batch_get fetches multiple cards in one call
+    const batch = await mcpCall(`/mcp/room/${roomId}`, "tools/call", {
+      name: "kb_batch_get",
+      arguments: { docs: [doc1.shortId, doc2.shortId, "doc-nonexistent"] },
+    });
+    assert.equal(batch.json.result.structuredContent.count, 2);
+    assert.deepEqual(batch.json.result.structuredContent.missing, ["doc-nonexistent"]);
+
+    // 2. kb_read_content supports `doc:start:max` shorthand & line numbers
+    const readRes = await mcpCall(`/mcp/room/${roomId}`, "tools/call", {
+      name: "kb_read_content",
+      arguments: { doc: `${doc1.shortId}:2:2`, lineNumbers: true },
+    });
+    assert.equal(readRes.json.result.isError, undefined);
+    assert.match(readRes.json.result.content[0].text, /2 \| 第2行内容/u);
+    assert.match(readRes.json.result.content[0].text, /3 \| 第3行关键阈值/u);
+
+    // 3. Knowledge gap loop: zero-hit kb_search -> kb_get_gaps -> kb_upsert_index(resolveGapId)
+    const missSearch = await mcpCall(`/mcp/room/${roomId}`, "tools/call", {
+      name: "kb_search",
+      arguments: { query: "数据库连接池耗尽如何扩容" },
+    });
+    assert.equal(missSearch.json.result.structuredContent.hits.length, 0);
+    assert.equal(missSearch.json.result.structuredContent.gapRecorded, true);
+
+    const gapsRes = await mcpCall(`/mcp/room/${roomId}`, "tools/call", {
+      name: "kb_get_gaps",
+      arguments: { status: "open" },
+    });
+    const gap = gapsRes.json.result.structuredContent.gaps.find((g) => g.query.includes("数据库连接池"));
+    assert.ok(gap);
+
+    const filled = await mcpCall(`/mcp/kb/${kb.slug}`, "tools/call", {
+      name: "kb_upsert_index",
+      arguments: {
+        title: "数据库连接池扩容手册",
+        summary: "连接池耗尽时的紧急扩容与慢查询定位。",
+        problems: ["数据库连接池耗尽如何扩容？"],
+        resolveGapId: gap.id,
+      },
+    });
+    assert.equal(filled.json.result.structuredContent.action, "created");
+    const gapsAfter = await mcpCall(`/mcp/room/${roomId}`, "tools/call", {
+      name: "kb_get_gaps",
+      arguments: { status: "open" },
+    });
+    assert.ok(!gapsAfter.json.result.structuredContent.gaps.some((g) => g.id === gap.id));
+
+    // 4. Duplicate guard blocks creating identical title without force, allows with force=true
+    const dupBlocked = await mcpCall(`/mcp/kb/${kb.slug}`, "tools/call", {
+      name: "kb_upsert_index",
+      arguments: { title: "数据库连接池扩容手册", summary: "重复提交" },
+    });
+    assert.equal(dupBlocked.json.result.structuredContent.action, "duplicate_blocked");
+
+    const forced = await mcpCall(`/mcp/kb/${kb.slug}`, "tools/call", {
+      name: "kb_upsert_index",
+      arguments: { title: "数据库连接池扩容手册", summary: "强制新建副本", force: true },
+    });
+    assert.equal(forced.json.result.structuredContent.action, "created");
+
+    // 5. Feedback with comment persists on card
+    const fbRes = await mcpCall(`/mcp/room/${roomId}`, "tools/call", {
+      name: "kb_feedback",
+      arguments: { doc: doc1.shortId, kind: "helpful", comment: "P0 止损流程很清晰" },
+    });
+    assert.equal(fbRes.json.result.structuredContent.helpfulCount, 1);
+    assert.match(store.getDocument(doc1.id).lastFeedbackNote, /P0 止损流程很清晰/u);
+
+    // 6. Lightweight direct HTTP POST /query/room/:roomId (no MCP handshake)
+    const directRes = await fetch(`http://127.0.0.1:${status.port}/query/room/${roomId}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "数据库连接池耗尽", topK: 3 }),
+    });
+    assert.equal(directRes.status, 200);
+    const directJson = await directRes.json();
+    assert.ok(directJson.hits.length >= 1);
+    assert.equal(directJson.hits[0].title, "数据库连接池扩容手册");
+    assert.equal(directJson.kbContexts[0].context, "紧急故障处理请先执行止损步骤。");
+  } finally {
+    await mcp.stop();
+    store.close();
+    await env.cleanup();
+  }
+});
+
+test("v1.1.0 Non-blocking activate(ctx): returns immediately under slow IPC & hardens runtime file mode 0600", async () => {
+  const env = await createTempEnv();
+  const handlers = new Map();
+  const t0 = Date.now();
+  const dispose = await activate({
+    dataDir: env.extDataDir,
+    handle: (m, fn) => handlers.set(m, fn),
+    readSettings: async () => {
+      await new Promise((r) => setTimeout(r, 320));
+      return { mcpEnabled: true, mcpPort: 39819, mcpToken: "", mirrorIndexMarkdown: true };
+    },
+    writeSettings: async () => {},
+  });
+  const elapsed = Date.now() - t0;
+
+  try {
+    // activate() must not block on slow readSettings() IPC (prevents CodexHost Backend activate timed out)
+    assert.ok(elapsed < 120, `Expected non-blocking activate() < 120ms, got ${elapsed}ms`);
+    assert.ok(handlers.has("overview.get"));
+
+    // Calling an RPC transparently awaits background hydration
+    const ov = await handlers.get("overview.get")();
+    assert.equal(ov.mcp.running, true);
+    assert.equal(ov.mcp.port, 39819);
+    assert.equal(ov.tools.length, 9);
+
+    // Verify 0600 permission hardening on runtime metadata
+    const runtimeStat = await stat(path.join(env.extDataDir, "mcp-runtime.json"));
+    assert.equal(runtimeStat.mode & 0o777, 0o600);
   } finally {
     await dispose();
     await env.cleanup();

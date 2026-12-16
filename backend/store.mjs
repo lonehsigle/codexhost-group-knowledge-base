@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,6 +13,72 @@ import {
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const MAX_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2 MiB for plain-text preview/chunking
 export const MAX_DOCS_PER_KB = 2000;
+export const MAX_REVISIONS_PER_DOC = 20;
+export const MAX_SEARCH_GAPS = 200;
+
+/**
+ * Extracts Obsidian / Basic-Memory style `[[target]]` or `[[target|alias]]` wikilinks from text.
+ */
+export function extractWikiLinks(...texts) {
+  const seen = new Set();
+  const links = [];
+  const re = /\[\[([^[\]|#\r\n]{1,120})(?:[|#][^[\]\r\n]*)?\]\]/gu;
+  for (const raw of texts) {
+    const str = String(raw ?? "");
+    if (!str || !str.includes("[[")) continue;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      const target = m[1].trim();
+      if (!target) continue;
+      const key = target.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      links.push(target);
+      if (links.length >= 30) return links;
+    }
+  }
+  return links;
+}
+
+function makeBigrams(text) {
+  const clean = String(text ?? "")
+    .toLowerCase()
+    .replace(/[\s\-_./\\:：,，。;；()[\]{}"'`]+/gu, "");
+  const set = new Set();
+  if (!clean) return set;
+  if (clean.length <= 2) {
+    set.add(clean);
+    return set;
+  }
+  for (let i = 0; i < clean.length - 1; i += 1) {
+    set.add(clean.slice(i, i + 2));
+  }
+  return set;
+}
+
+export function computeTitleSimilarity(a, b) {
+  const left = String(a ?? "").trim().toLowerCase();
+  const right = String(b ?? "").trim().toLowerCase();
+  if (!left || !right) return 0;
+  if (left === right) return 1;
+  const setA = makeBigrams(left);
+  const setB = makeBigrams(right);
+  if (!setA.size || !setB.size) return 0;
+  let inter = 0;
+  for (const g of setA) {
+    if (setB.has(g)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+export function normalizeGapQuery(raw) {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/gu, " ")
+    .slice(0, 200);
+}
 
 export function toJsonSafe(value) {
   if (value === null || value === undefined) return null;
@@ -181,7 +247,10 @@ export function renderDocIndexMarkdown(kb, doc) {
     `status: ${yamlEscape(doc.status)}`,
     `filePath: ${yamlEscape(doc.filePath)}`,
     `ext: ${yamlEscape(doc.ext)}`,
+    `version: ${Number(doc.version || 1)}`,
+    `hitCount: ${Number(doc.hitCount || 0)}`,
     `tags: [${(doc.tags ?? []).map(yamlEscape).join(", ")}]`,
+    ...(doc.links?.length ? [`links: [${doc.links.map(yamlEscape).join(", ")}]`] : []),
     `updatedAt: ${yamlEscape(doc.updatedAt)}`,
     "---",
     "",
@@ -225,6 +294,7 @@ export function renderKbCatalogMarkdown(kb, docs) {
     `# External Brain Index: ${kb.name} (\`${kb.slug}\`)`,
     "",
     kb.description ? `> ${kb.description}\n` : "",
+    kb.agentContext ? `## Agent Context\n\n${kb.agentContext}\n` : "",
     `- **Scope**: ${kb.scope}`,
     `- **Documents**: ${docs.length}`,
     `- **Updated**: ${new Date().toISOString()}`,
@@ -239,11 +309,16 @@ export function renderKbCatalogMarkdown(kb, docs) {
       const stateFlag = d.enabled ? d.status : "disabled";
       const tagStr = d.tags?.length ? ` [${d.tags.join(", ")}]` : "";
       lines.push(`### \`${d.shortId}\` ${d.title}${tagStr}`);
-      lines.push(`- **Type**: ${d.ext || d.sourceType} | **Mode**: ${d.parseMode} | **State**: ${stateFlag}`);
+      lines.push(
+        `- **Type**: ${d.ext || d.sourceType} | **Mode**: ${d.parseMode} | **State**: ${stateFlag} | **Ver**: v${d.version || 1} | **Hits**: ${d.hitCount || 0}`,
+      );
       if (d.filePath) lines.push(`- **Path**: \`${d.filePath}\``);
       if (d.summary) lines.push(`- **Summary**: ${d.summary}`);
       if (d.problems?.length) {
         lines.push(`- **Triggers**: ${d.problems.slice(0, 4).map((p) => p.question).join(" / ")}`);
+      }
+      if (d.links?.length) {
+        lines.push(`- **Links**: ${d.links.map((l) => `[[${l}]]`).join(", ")}`);
       }
       lines.push("");
     }
@@ -300,6 +375,7 @@ export class KnowledgeBaseStore {
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.#migrate();
     this.#ensureDefaultKb();
+    await chmod(this.dbPath, 0o600).catch(() => {});
     await this.#syncAllMirrorsSafe();
     return this;
   }
@@ -451,7 +527,51 @@ export class KnowledgeBaseStore {
         content,
         tokenize='trigram'
       );
+
+      CREATE TABLE IF NOT EXISTS doc_revisions (
+        id TEXT PRIMARY KEY,
+        doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        kb_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        actor TEXT NOT NULL DEFAULT 'human',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_doc_revisions_doc ON doc_revisions(doc_id, version DESC);
+
+      CREATE TABLE IF NOT EXISTS search_gaps (
+        id TEXT PRIMARY KEY,
+        query_norm TEXT UNIQUE NOT NULL,
+        sample_query TEXT NOT NULL,
+        room_id TEXT NOT NULL DEFAULT '',
+        kb_ids_json TEXT NOT NULL DEFAULT '[]',
+        miss_count INTEGER NOT NULL DEFAULT 1,
+        best_score REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolved_doc_id TEXT,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_search_gaps_status ON search_gaps(status, miss_count DESC, last_seen_at DESC);
     `);
+
+    // Smooth additive schema migrations for existing v1.0.0 databases
+    this.#ensureColumn("knowledge_bases", "agent_context", "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn("knowledge_bases", "keyword_weight", "REAL NOT NULL DEFAULT 0.45");
+    this.#ensureColumn("knowledge_bases", "default_min_score", "REAL NOT NULL DEFAULT 0.05");
+    this.#ensureColumn("documents", "version", "INTEGER NOT NULL DEFAULT 1");
+    this.#ensureColumn("documents", "hit_count", "INTEGER NOT NULL DEFAULT 0");
+    this.#ensureColumn("documents", "last_hit_at", "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn("documents", "links_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.#ensureColumn("documents", "last_feedback_note", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  #ensureColumn(table, column, definition) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   #ensureDefaultKb() {
@@ -511,6 +631,9 @@ export class KnowledgeBaseStore {
       slug: row.slug,
       name: row.name,
       description: row.description || "",
+      agentContext: row.agent_context || "",
+      keywordWeight: Number.isFinite(Number(row.keyword_weight)) ? Number(row.keyword_weight) : 0.45,
+      defaultMinScore: Number.isFinite(Number(row.default_min_score)) ? Number(row.default_min_score) : 0.05,
       scope: row.scope || "shared",
       ownerRoomId: row.owner_room_id || null,
       allowAgentWrite: row.allow_agent_write === 1,
@@ -566,6 +689,11 @@ export class KnowledgeBaseStore {
         ? input.embeddingProfileId.trim()
         : null;
     const description = String(input.description ?? "").trim().slice(0, 600);
+    const agentContext = String(input.agentContext ?? "").trim().slice(0, 1200);
+    const rawKwWeight = Number(input.keywordWeight);
+    const keywordWeight = Number.isFinite(rawKwWeight) ? Math.max(0.05, Math.min(0.95, rawKwWeight)) : 0.45;
+    const rawMinScore = Number(input.defaultMinScore);
+    const defaultMinScore = Number.isFinite(rawMinScore) ? Math.max(0, Math.min(0.9, rawMinScore)) : 0.05;
 
     let baseSlug = slugify(input.slug || name, "kb");
     let slug = baseSlug;
@@ -580,14 +708,17 @@ export class KnowledgeBaseStore {
     this.db
       .prepare(
         `INSERT INTO knowledge_bases
-         (id, slug, name, description, scope, owner_room_id, allow_agent_write, retrieval_mode, embedding_profile_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, slug, name, description, agent_context, keyword_weight, default_min_score, scope, owner_room_id, allow_agent_write, retrieval_mode, embedding_profile_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         slug,
         name,
         description,
+        agentContext,
+        keywordWeight,
+        defaultMinScore,
         scope,
         ownerRoomId,
         allowAgentWrite,
@@ -615,6 +746,18 @@ export class KnowledgeBaseStore {
       patch.description !== undefined
         ? String(patch.description).trim().slice(0, 600)
         : existing.description;
+    const agentContext =
+      patch.agentContext !== undefined
+        ? String(patch.agentContext).trim().slice(0, 1200)
+        : existing.agentContext;
+    const keywordWeight =
+      patch.keywordWeight !== undefined && Number.isFinite(Number(patch.keywordWeight))
+        ? Math.max(0.05, Math.min(0.95, Number(patch.keywordWeight)))
+        : existing.keywordWeight;
+    const defaultMinScore =
+      patch.defaultMinScore !== undefined && Number.isFinite(Number(patch.defaultMinScore))
+        ? Math.max(0, Math.min(0.9, Number(patch.defaultMinScore)))
+        : existing.defaultMinScore;
     const scope =
       patch.scope !== undefined && ["global", "shared", "room"].includes(patch.scope)
         ? patch.scope
@@ -649,13 +792,17 @@ export class KnowledgeBaseStore {
     this.db
       .prepare(
         `UPDATE knowledge_bases
-         SET name = ?, description = ?, scope = ?, owner_room_id = ?, allow_agent_write = ?,
+         SET name = ?, description = ?, agent_context = ?, keyword_weight = ?, default_min_score = ?,
+             scope = ?, owner_room_id = ?, allow_agent_write = ?,
              retrieval_mode = ?, embedding_profile_id = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         name,
         description,
+        agentContext,
+        keywordWeight,
+        defaultMinScore,
         scope,
         ownerRoomId,
         allowAgentWrite,
@@ -842,6 +989,7 @@ export class KnowledgeBaseStore {
     if (!row) return null;
     let outline = [];
     let tags = [];
+    let links = [];
     try {
       outline = JSON.parse(row.outline_json || "[]");
     } catch {
@@ -851,6 +999,11 @@ export class KnowledgeBaseStore {
       tags = JSON.parse(row.tags_json || "[]");
     } catch {
       tags = [];
+    }
+    try {
+      links = JSON.parse(row.links_json || "[]");
+    } catch {
+      links = [];
     }
     const problems = this.#loadDocProblems(row.id);
     const segStats = this.db
@@ -877,12 +1030,17 @@ export class KnowledgeBaseStore {
       summary: row.summary || "",
       outline,
       tags,
+      links,
       notes: row.notes || "",
       problems,
       enabled: row.enabled === 1,
       status: row.status || "index_only",
+      version: Number(row.version || 1),
+      hitCount: Number(row.hit_count || 0),
+      lastHitAt: row.last_hit_at || "",
       helpfulCount: Number(row.helpful_count || 0),
       outdatedCount: Number(row.outdated_count || 0),
+      lastFeedbackNote: row.last_feedback_note || "",
       segmentCount: Number(segStats?.seg_count || 0),
       embeddedSegmentCount: Number(segStats?.emb_count || 0),
       createdBy: row.created_by || "human",
@@ -964,6 +1122,87 @@ export class KnowledgeBaseStore {
         enabled: r.enabled === 1,
         updatedAt: r.updated_at,
       }));
+  }
+
+  /**
+   * Batch loads enabled segments for multiple knowledge bases in a single query
+   * to avoid N+1 SQLite reads during search.
+   */
+  listSegmentsForKbs(kbIds, { enabledOnly = true } = {}) {
+    const map = new Map();
+    if (!Array.isArray(kbIds) || !kbIds.length) return map;
+    const placeholders = kbIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM segments
+         WHERE kb_id IN (${placeholders}) ${enabledOnly ? "AND enabled = 1" : ""}
+         ORDER BY doc_id ASC, seq ASC`,
+      )
+      .all(...kbIds);
+    for (const r of rows) {
+      const seg = {
+        id: r.id,
+        docId: r.doc_id,
+        kbId: r.kb_id,
+        kind: r.kind,
+        seq: Number(r.seq || 0),
+        heading: r.heading || "",
+        content: r.content,
+        pageHint: r.page_hint || "",
+        charCount: Number(r.char_count || 0),
+        enabled: r.enabled === 1,
+        updatedAt: r.updated_at,
+      };
+      let arr = map.get(seg.docId);
+      if (!arr) {
+        arr = [];
+        map.set(seg.docId, arr);
+      }
+      arr.push(seg);
+    }
+    return map;
+  }
+
+  /**
+   * Checks whether a knowledge base already contains a document with the exact same filePath
+   * or a highly similar title (deduplication guard inspired by kb-server).
+   */
+  findPotentialDuplicates({ kbId, title = "", filePath = "", excludeDocId = null, threshold = 0.82 } = {}) {
+    const kb = this.getKnowledgeBase(kbId);
+    if (!kb) return [];
+    const normPath = filePath ? String(filePath).trim().toLowerCase() : "";
+    const normTitle = String(title ?? "").trim();
+    const docs = this.listDocuments(kb.id, { includeDisabled: true });
+    const duplicates = [];
+    for (const d of docs) {
+      if (excludeDocId && d.id === excludeDocId) continue;
+      if (normPath && d.filePath && d.filePath.trim().toLowerCase() === normPath) {
+        duplicates.push({
+          docId: d.id,
+          shortId: d.shortId,
+          title: d.title,
+          filePath: d.filePath,
+          reason: "same_path",
+          similarity: 1,
+        });
+        continue;
+      }
+      if (normTitle) {
+        const sim = computeTitleSimilarity(normTitle, d.title);
+        if (sim >= threshold) {
+          duplicates.push({
+            docId: d.id,
+            shortId: d.shortId,
+            title: d.title,
+            filePath: d.filePath,
+            reason: sim === 1 ? "same_title" : "similar_title",
+            similarity: Number(sim.toFixed(3)),
+          });
+        }
+      }
+    }
+    duplicates.sort((a, b) => b.similarity - a.similarity);
+    return duplicates.slice(0, 5);
   }
 
   /**
@@ -1203,6 +1442,7 @@ export class KnowledgeBaseStore {
     const tags = normalizeStringArray(input.tags, { maxItems: 24, maxLen: 48 });
     const problems = normalizeStringArray(input.problems, { maxItems: 20, maxLen: 200 });
     const notes = String(input.notes ?? "").trim().slice(0, 20_000);
+    const links = extractWikiLinks(summary, notes);
     const enabled = input.enabled === false ? 0 : 1;
     const parseMode = input.parseMode === "parsed_chunks" ? "parsed_chunks" : "index_only";
     const createdBy = String(input.createdBy ?? "human").trim().slice(0, 64) || "human";
@@ -1217,9 +1457,9 @@ export class KnowledgeBaseStore {
         .prepare(
           `INSERT INTO documents
            (id, short_id, kb_id, title, source_type, file_path, vault_rel_path, ext, mime,
-            file_size, file_mtime_ms, parse_mode, summary, outline_json, tags_json, notes,
-            enabled, status, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'index_only', ?, ?, ?)`,
+            file_size, file_mtime_ms, parse_mode, summary, outline_json, tags_json, links_json, notes,
+            enabled, status, version, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'index_only', 1, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1237,6 +1477,7 @@ export class KnowledgeBaseStore {
           summary,
           JSON.stringify(outline),
           JSON.stringify(tags),
+          JSON.stringify(links),
           notes,
           enabled,
           createdBy,
@@ -1282,6 +1523,7 @@ export class KnowledgeBaseStore {
         : existing.tags;
     const notes =
       patch.notes !== undefined ? String(patch.notes).trim().slice(0, 20_000) : existing.notes;
+    const links = extractWikiLinks(summary, notes);
     const enabled =
       patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
     const filePath =
@@ -1315,13 +1557,21 @@ export class KnowledgeBaseStore {
     }
 
     const now = new Date().toISOString();
+    const shouldSnapshot = patch.saveRevision !== false;
+    const nextVersion = shouldSnapshot ? Number(existing.version || 1) + 1 : Number(existing.version || 1);
+    const actor = String(patch.actor ?? "human").trim().slice(0, 64) || "human";
+    const revisionNote = String(patch.revisionNote ?? "").trim().slice(0, 200);
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (shouldSnapshot) {
+        this.#insertDocRevisionUnlocked(existing, { actor, note: revisionNote, createdAt: now });
+      }
       this.db
         .prepare(
           `UPDATE documents
-           SET title = ?, summary = ?, outline_json = ?, tags_json = ?, notes = ?,
-               file_path = ?, file_size = ?, file_mtime_ms = ?, enabled = ?, status = ?, updated_at = ?
+           SET title = ?, summary = ?, outline_json = ?, tags_json = ?, links_json = ?, notes = ?,
+               file_path = ?, file_size = ?, file_mtime_ms = ?, enabled = ?, status = ?, version = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -1329,12 +1579,14 @@ export class KnowledgeBaseStore {
           summary,
           JSON.stringify(outline),
           JSON.stringify(tags),
+          JSON.stringify(links),
           notes,
           filePath,
           fileSize,
           fileMtimeMs,
           enabled,
           status,
+          nextVersion,
           now,
           existing.id,
         );
@@ -1404,15 +1656,438 @@ export class KnowledgeBaseStore {
     return { deleted: existing };
   }
 
-  recordDocumentFeedback(docSelector, kind = "helpful") {
+  #insertDocRevisionUnlocked(doc, { actor = "human", note = "", createdAt = new Date().toISOString() } = {}) {
+    const snapshot = {
+      title: doc.title,
+      summary: doc.summary,
+      outline: doc.outline,
+      tags: doc.tags,
+      problems: (doc.problems || []).map((p) => (typeof p === "string" ? p : p.question)),
+      notes: doc.notes,
+      filePath: doc.filePath,
+      enabled: doc.enabled,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO doc_revisions (id, doc_id, kb_id, version, snapshot_json, actor, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        doc.id,
+        doc.kbId,
+        Number(doc.version || 1),
+        JSON.stringify(snapshot),
+        actor,
+        note,
+        createdAt,
+      );
+    // Keep only the latest MAX_REVISIONS_PER_DOC snapshots per document
+    this.db
+      .prepare(
+        `DELETE FROM doc_revisions
+         WHERE doc_id = ?
+           AND id NOT IN (
+             SELECT id FROM doc_revisions WHERE doc_id = ? ORDER BY version DESC, created_at DESC LIMIT ?
+           )`,
+      )
+      .run(doc.id, doc.id, MAX_REVISIONS_PER_DOC);
+  }
+
+  listDocumentRevisions(docSelector) {
+    const doc = this.getDocument(docSelector);
+    if (!doc) throw new Error("Document index not found");
+    return this.db
+      .prepare(
+        "SELECT * FROM doc_revisions WHERE doc_id = ? ORDER BY version DESC, created_at DESC LIMIT ?",
+      )
+      .all(doc.id, MAX_REVISIONS_PER_DOC)
+      .map((r) => {
+        let snapshot = {};
+        try {
+          snapshot = JSON.parse(r.snapshot_json || "{}");
+        } catch {
+          snapshot = {};
+        }
+        return {
+          id: r.id,
+          docId: r.doc_id,
+          version: Number(r.version || 1),
+          actor: r.actor || "human",
+          note: r.note || "",
+          createdAt: r.created_at,
+          snapshot,
+        };
+      });
+  }
+
+  async restoreDocumentRevision(docSelector, revisionId, { actor = "human" } = {}) {
+    const doc = this.getDocument(docSelector);
+    if (!doc) throw new Error("Document index not found");
+    const row = this.db
+      .prepare("SELECT * FROM doc_revisions WHERE id = ? AND doc_id = ? LIMIT 1")
+      .get(revisionId, doc.id);
+    if (!row) throw new Error("Revision snapshot not found");
+    const snap = JSON.parse(row.snapshot_json || "{}");
+    return await this.updateDocumentIndex(doc.id, {
+      title: snap.title ?? doc.title,
+      summary: snap.summary ?? "",
+      outline: snap.outline ?? [],
+      tags: snap.tags ?? [],
+      problems: snap.problems ?? [],
+      notes: snap.notes ?? "",
+      filePath: snap.filePath ?? doc.filePath,
+      enabled: snap.enabled ?? doc.enabled,
+      actor,
+      revisionNote: `Restored from v${row.version}`,
+    });
+  }
+
+  recordDocumentHits(docIds = []) {
+    if (!Array.isArray(docIds) || !docIds.length) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      "UPDATE documents SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+    );
+    const seen = new Set();
+    for (const id of docIds) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      stmt.run(now, id);
+    }
+  }
+
+  recordDocumentFeedback(docSelector, kind = "helpful", comment = "") {
     const existing = this.getDocument(docSelector);
     if (!existing) throw new Error("Document index not found");
     const col = kind === "outdated" ? "outdated_count" : "helpful_count";
     const now = new Date().toISOString();
-    this.db
-      .prepare(`UPDATE documents SET ${col} = ${col} + 1, updated_at = ? WHERE id = ?`)
-      .run(now, existing.id);
+    const cleanComment = String(comment ?? "").trim().slice(0, 300);
+    if (cleanComment) {
+      this.db
+        .prepare(
+          `UPDATE documents SET ${col} = ${col} + 1, last_feedback_note = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(`[${kind}] ${cleanComment}`, now, existing.id);
+    } else {
+      this.db
+        .prepare(`UPDATE documents SET ${col} = ${col} + 1, updated_at = ? WHERE id = ?`)
+        .run(now, existing.id);
+    }
     return this.getDocument(existing.id);
+  }
+
+  /**
+   * Discovers outgoing [[wikilinks]], incoming backlinks, and tag/topic related index cards
+   * across visible knowledge bases (inspired by Basic Memory & zavora-ai/mcp-knowledge-base).
+   */
+  getRelatedDocuments(docSelector, { kbIds = null, limit = 6 } = {}) {
+    const target = this.getDocument(docSelector);
+    if (!target) throw new Error("Document index not found");
+
+    const scopeKbIds = Array.isArray(kbIds) && kbIds.length ? kbIds : [target.kbId];
+    const allDocs = [];
+    for (const kbId of scopeKbIds) {
+      for (const d of this.listDocuments(kbId, { includeDisabled: false })) {
+        if (d.id !== target.id) allDocs.push(d);
+      }
+    }
+
+    const kbNameMap = new Map(this.listKnowledgeBases().map((k) => [k.id, { name: k.name, slug: k.slug }]));
+    const targetShort = target.shortId.toLowerCase();
+    const targetTitle = target.title.trim().toLowerCase();
+    const targetLinkKeys = new Set((target.links || []).map((l) => l.trim().toLowerCase()));
+    const targetTags = new Set((target.tags || []).map((t) => t.trim().toLowerCase()));
+    const targetWords = makeBigrams(
+      `${target.title} ${(target.problems || []).map((p) => p.question).join(" ")}`,
+    );
+
+    const outgoing = [];
+    const backlinks = [];
+    const related = [];
+
+    const toBrief = (d, extra) => ({
+      docId: d.id,
+      shortId: d.shortId,
+      kbId: d.kbId,
+      kbName: kbNameMap.get(d.kbId)?.name || "",
+      kbSlug: kbNameMap.get(d.kbId)?.slug || "",
+      title: d.title,
+      ext: d.ext,
+      sourceType: d.sourceType,
+      tags: d.tags,
+      summary: d.summary.slice(0, 140),
+      ...extra,
+    });
+
+    for (const d of allDocs) {
+      const dShort = d.shortId.toLowerCase();
+      const dTitle = d.title.trim().toLowerCase();
+      const dLinkKeys = new Set((d.links || []).map((l) => l.trim().toLowerCase()));
+
+      const isOutgoing =
+        targetLinkKeys.has(dShort) ||
+        targetLinkKeys.has(dTitle) ||
+        [...targetLinkKeys].some((lk) => lk.length >= 3 && dTitle.includes(lk));
+      if (isOutgoing) {
+        outgoing.push(toBrief(d, { relation: "wikilink" }));
+      }
+
+      const isBacklink =
+        dLinkKeys.has(targetShort) ||
+        dLinkKeys.has(targetTitle) ||
+        [...dLinkKeys].some((lk) => lk.length >= 3 && targetTitle.includes(lk));
+      if (isBacklink) {
+        backlinks.push(toBrief(d, { relation: "backlink" }));
+      }
+
+      const sharedTags = (d.tags || []).filter((t) => targetTags.has(t.trim().toLowerCase()));
+      let overlap = 0;
+      if (targetWords.size > 0) {
+        const dWords = makeBigrams(`${d.title} ${(d.problems || []).map((p) => p.question).join(" ")}`);
+        let inter = 0;
+        for (const w of dWords) if (targetWords.has(w)) inter += 1;
+        overlap = dWords.size > 0 ? inter / Math.max(targetWords.size, dWords.size) : 0;
+      }
+      const score = sharedTags.length * 0.45 + overlap * 0.9 + (isOutgoing || isBacklink ? 0.4 : 0);
+      if (score >= 0.25) {
+        related.push(
+          toBrief(d, {
+            relation: sharedTags.length ? "shared_tags" : "topic_overlap",
+            sharedTags,
+            score: Number(Math.min(1, score).toFixed(3)),
+          }),
+        );
+      }
+    }
+
+    related.sort((a, b) => b.score - a.score);
+    return {
+      docId: target.id,
+      shortId: target.shortId,
+      outgoing: outgoing.slice(0, limit),
+      backlinks: backlinks.slice(0, limit),
+      related: related.slice(0, limit),
+    };
+  }
+
+  // -------------------- Knowledge Gap Detection (Self-Evolving Loop) --------------------
+
+  recordSearchGap({ query, roomId = "", kbIds = [], bestScore = 0 } = {}) {
+    const sample = String(query ?? "").trim().slice(0, 200);
+    const norm = normalizeGapQuery(sample);
+    if (!norm || norm.length < 2) return null;
+    const now = new Date().toISOString();
+    const cleanRoom = String(roomId ?? "").trim().toLowerCase();
+    const cleanScore = Number.isFinite(Number(bestScore)) ? Number(Number(bestScore).toFixed(4)) : 0;
+    const existing = this.db.prepare("SELECT * FROM search_gaps WHERE query_norm = ? LIMIT 1").get(norm);
+
+    if (existing) {
+      const nextStatus = existing.status === "dismissed" ? "dismissed" : "open";
+      this.db
+        .prepare(
+          `UPDATE search_gaps
+           SET sample_query = ?, room_id = COALESCE(NULLIF(?, ''), room_id), kb_ids_json = ?,
+               miss_count = miss_count + 1, best_score = MAX(best_score, ?),
+               status = ?, last_seen_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          sample,
+          cleanRoom,
+          JSON.stringify(kbIds.slice(0, 12)),
+          cleanScore,
+          nextStatus,
+          now,
+          existing.id,
+        );
+      return this.getSearchGap(existing.id);
+    }
+
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO search_gaps
+         (id, query_norm, sample_query, room_id, kb_ids_json, miss_count, best_score, status, first_seen_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, 'open', ?, ?)`,
+      )
+      .run(id, norm, sample, cleanRoom, JSON.stringify(kbIds.slice(0, 12)), cleanScore, now, now);
+
+    // Cap stored gaps to MAX_SEARCH_GAPS
+    this.db
+      .prepare(
+        `DELETE FROM search_gaps
+         WHERE id NOT IN (SELECT id FROM search_gaps ORDER BY last_seen_at DESC LIMIT ?)`,
+      )
+      .run(MAX_SEARCH_GAPS);
+
+    return this.getSearchGap(id);
+  }
+
+  #mapGapRow(r) {
+    if (!r) return null;
+    let kbIds = [];
+    try {
+      kbIds = JSON.parse(r.kb_ids_json || "[]");
+    } catch {
+      kbIds = [];
+    }
+    return {
+      id: r.id,
+      query: r.sample_query,
+      queryNorm: r.query_norm,
+      roomId: r.room_id || "",
+      kbIds,
+      missCount: Number(r.miss_count || 1),
+      bestScore: Number(r.best_score || 0),
+      status: r.status || "open",
+      resolvedDocId: r.resolved_doc_id || null,
+      firstSeenAt: r.first_seen_at,
+      lastSeenAt: r.last_seen_at,
+    };
+  }
+
+  getSearchGap(gapId) {
+    const r = this.db.prepare("SELECT * FROM search_gaps WHERE id = ? LIMIT 1").get(gapId);
+    return this.#mapGapRow(r);
+  }
+
+  listSearchGaps({ status = "open", roomId = null, limit = 30 } = {}) {
+    const where = [];
+    const args = [];
+    if (status && status !== "all") {
+      where.push("status = ?");
+      args.push(status);
+    }
+    if (roomId) {
+      where.push("(room_id = ? OR room_id = '')");
+      args.push(String(roomId).trim().toLowerCase());
+    }
+    const maxRows = Math.max(1, Math.min(100, Number(limit) || 30));
+    const sql = `SELECT * FROM search_gaps ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+                 ORDER BY miss_count DESC, last_seen_at DESC LIMIT ?`;
+    return this.db
+      .prepare(sql)
+      .all(...args, maxRows)
+      .map((r) => this.#mapGapRow(r));
+  }
+
+  updateSearchGapStatus(gapId, { status = "resolved", resolvedDocId = null } = {}) {
+    const existing = this.getSearchGap(gapId);
+    if (!existing) throw new Error("Search gap not found");
+    const nextStatus = ["open", "resolved", "dismissed"].includes(status) ? status : "resolved";
+    this.db
+      .prepare("UPDATE search_gaps SET status = ?, resolved_doc_id = ? WHERE id = ?")
+      .run(nextStatus, resolvedDocId || existing.resolvedDocId, existing.id);
+    return this.getSearchGap(existing.id);
+  }
+
+  clearSearchGaps({ status = null } = {}) {
+    if (status && status !== "all") {
+      this.db.prepare("DELETE FROM search_gaps WHERE status = ?").run(status);
+    } else {
+      this.db.prepare("DELETE FROM search_gaps").run();
+    }
+    return { ok: true };
+  }
+
+  // -------------------- Portable KB Export / Import (No Secrets) --------------------
+
+  exportKnowledgeBaseJson(kbIdOrSlug) {
+    const kb = this.getKnowledgeBase(kbIdOrSlug);
+    if (!kb) throw new Error("Knowledge base not found");
+    const docs = this.listDocuments(kb.id, { includeDisabled: true });
+    return {
+      format: "codexhost-external-brain-kb-v1",
+      exportedAt: new Date().toISOString(),
+      knowledgeBase: {
+        name: kb.name,
+        slug: kb.slug,
+        description: kb.description,
+        agentContext: kb.agentContext,
+        keywordWeight: kb.keywordWeight,
+        defaultMinScore: kb.defaultMinScore,
+        scope: kb.scope,
+        allowAgentWrite: kb.allowAgentWrite,
+        retrievalMode: kb.retrievalMode,
+      },
+      documents: docs.map((d) => ({
+        title: d.title,
+        sourceType: d.sourceType === "vault_file" ? "file_ref" : d.sourceType,
+        filePath: d.filePath,
+        ext: d.ext,
+        parseMode: d.parseMode,
+        summary: d.summary,
+        outline: d.outline,
+        tags: d.tags,
+        problems: (d.problems || []).map((p) => p.question),
+        notes: d.notes,
+        enabled: d.enabled,
+      })),
+    };
+  }
+
+  async importKnowledgeBaseJson({ kbId = null, payload, dedupe = true } = {}) {
+    const data = typeof payload === "string" ? JSON.parse(payload) : payload;
+    if (!data || typeof data !== "object" || !Array.isArray(data.documents)) {
+      throw new Error("Invalid External Brain export JSON (missing documents array)");
+    }
+    let targetKb = kbId ? this.getKnowledgeBase(kbId) : null;
+    if (!targetKb) {
+      const meta = data.knowledgeBase || {};
+      targetKb = await this.createKnowledgeBase({
+        name: meta.name ? `${meta.name} (Imported)` : "Imported Knowledge Base",
+        description: meta.description || "",
+        agentContext: meta.agentContext || "",
+        keywordWeight: meta.keywordWeight,
+        defaultMinScore: meta.defaultMinScore,
+        scope: meta.scope === "global" ? "shared" : meta.scope || "shared",
+        allowAgentWrite: meta.allowAgentWrite !== false,
+        retrievalMode: meta.retrievalMode || "auto",
+      });
+    }
+
+    const imported = [];
+    const skipped = [];
+    for (const item of data.documents.slice(0, 500)) {
+      if (!item || typeof item !== "object") continue;
+      if (dedupe) {
+        const dupes = this.findPotentialDuplicates({
+          kbId: targetKb.id,
+          title: item.title || "",
+          filePath: item.filePath || "",
+          threshold: 0.92,
+        });
+        if (dupes.length > 0) {
+          skipped.push({ title: item.title || item.filePath || "untitled", reason: dupes[0].reason });
+          continue;
+        }
+      }
+      const created = await this.createDocumentIndex({
+        kbId: targetKb.id,
+        title: item.title,
+        sourceType: item.sourceType || (item.filePath ? "file_ref" : "note"),
+        filePath: item.filePath || "",
+        ext: item.ext || "",
+        summary: item.summary || "",
+        outline: item.outline || [],
+        tags: item.tags || [],
+        problems: item.problems || [],
+        notes: item.notes || "",
+        enabled: item.enabled !== false,
+        createdBy: "import",
+        autoExtractOutline: false,
+      });
+      imported.push({ docId: created.id, shortId: created.shortId, title: created.title });
+    }
+    return {
+      kbId: targetKb.id,
+      kbName: targetKb.name,
+      importedCount: imported.length,
+      skippedCount: skipped.length,
+      imported,
+      skipped,
+    };
   }
 
   /**

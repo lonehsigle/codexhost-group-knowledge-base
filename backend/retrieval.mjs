@@ -82,33 +82,78 @@ function escapeFtsTrigramTerm(term) {
   return `"${cleaned}"`;
 }
 
-function queryFtsDocIds(db, kbIds, phrases) {
+/**
+ * Queries SQLite FTS5 trigram tables using native bm25() column weights and returns
+ * a normalized Map<docId, bm25Score in (0, 1]>. Falls back gracefully on short queries.
+ */
+function queryFtsBm25Scores(db, kbIds, phrases) {
   const ftsTerms = phrases.map(escapeFtsTrigramTerm).filter(Boolean).slice(0, 8);
-  if (!ftsTerms.length || !kbIds.length) return new Set();
+  const scoreMap = new Map();
+  if (!ftsTerms.length || !kbIds.length) return scoreMap;
   const matchExpr = ftsTerms.join(" OR ");
   const placeholders = kbIds.map(() => "?").join(", ");
-  const hitIds = new Set();
+
+  const recordRaw = (docId, rawBm25, rankIdx = 0, scale = 5.5) => {
+    const mag = Math.abs(Number(rawBm25) || 0);
+    // In tiny KBs (1-5 docs), SQLite FTS5 clamps IDF near 1e-6 when df >= N/2.
+    // Combine rank-order signal with BM25 magnitude so authentic FTS5 hits never underflow to 0.
+    const magSignal = mag > 0 ? 1 - Math.exp(-mag / scale) : 0;
+    const rankSignal = 1 / (1 + rankIdx * 0.35);
+    const norm = Math.min(1, 0.45 * rankSignal + 0.55 * magSignal);
+    const prev = scoreMap.get(docId) || 0;
+    if (norm > prev) scoreMap.set(docId, Number(norm.toFixed(4)));
+  };
+
   try {
+    // docs_fts columns: doc_id(UNINDEXED), kb_id(UNINDEXED), title, summary, outline_text, tags_text, problems_text, notes, file_path
     const docRows = db
       .prepare(
-        `SELECT doc_id FROM docs_fts WHERE kb_id IN (${placeholders}) AND docs_fts MATCH ? LIMIT 80`,
+        `SELECT doc_id, bm25(docs_fts, 0.0, 0.0, 4.0, 2.0, 2.2, 3.0, 3.5, 1.2, 1.0) AS rank
+         FROM docs_fts
+         WHERE kb_id IN (${placeholders}) AND docs_fts MATCH ?
+         ORDER BY rank ASC
+         LIMIT 80`,
       )
       .all(...kbIds, matchExpr);
-    for (const r of docRows) hitIds.add(r.doc_id);
+    for (let i = 0; i < docRows.length; i += 1) {
+      recordRaw(docRows[i].doc_id, docRows[i].rank, i, 6.0);
+    }
   } catch {
-    // Non-fatal FTS syntax fallback
+    // Non-fatal FTS5 fallback
+    try {
+      const fallbackRows = db
+        .prepare(
+          `SELECT doc_id FROM docs_fts WHERE kb_id IN (${placeholders}) AND docs_fts MATCH ? LIMIT 80`,
+        )
+        .all(...kbIds, matchExpr);
+      for (let i = 0; i < fallbackRows.length; i += 1) {
+        recordRaw(fallbackRows[i].doc_id, 2.5, i, 6.0);
+      }
+    } catch {
+      // ignore
+    }
   }
+
   try {
+    // segments_fts columns: segment_id(UNINDEXED), doc_id(UNINDEXED), kb_id(UNINDEXED), heading, content
     const segRows = db
       .prepare(
-        `SELECT DISTINCT doc_id FROM segments_fts WHERE kb_id IN (${placeholders}) AND segments_fts MATCH ? LIMIT 80`,
+        `SELECT doc_id, MIN(bm25(segments_fts, 0.0, 0.0, 0.0, 2.5, 1.0)) AS rank
+         FROM segments_fts
+         WHERE kb_id IN (${placeholders}) AND segments_fts MATCH ?
+         GROUP BY doc_id
+         ORDER BY rank ASC
+         LIMIT 80`,
       )
       .all(...kbIds, matchExpr);
-    for (const r of segRows) hitIds.add(r.doc_id);
+    for (let i = 0; i < segRows.length; i += 1) {
+      recordRaw(segRows[i].doc_id, segRows[i].rank, i, 6.5);
+    }
   } catch {
-    // Non-fatal FTS syntax fallback
+    // Non-fatal FTS5 fallback
   }
-  return hitIds;
+
+  return scoreMap;
 }
 
 function scoreFieldMatch(text, { raw, phrases, tokens }) {
@@ -135,7 +180,7 @@ function scoreFieldMatch(text, { raw, phrases, tokens }) {
   return Math.min(1.5, score);
 }
 
-function scoreDocumentKeyword(doc, segments, parsedQuery, ftsHitSet) {
+function scoreDocumentKeyword(doc, segments, parsedQuery, ftsScoreMap, parsedIntent = null) {
   const reasons = [];
   const titleScore = scoreFieldMatch(doc.title, parsedQuery);
   if (titleScore > 0) reasons.push("title");
@@ -181,7 +226,10 @@ function scoreDocumentKeyword(doc, segments, parsedQuery, ftsHitSet) {
   }
   if (bestSegmentScore > 0) reasons.push("chunk");
 
-  const weighted =
+  const bm25Score = ftsScoreMap.get(doc.id) || 0;
+  if (bm25Score > 0) reasons.push("bm25");
+
+  let weighted =
     titleScore * 3.0 +
     bestProblemScore * 2.8 +
     tagsScore * 2.2 +
@@ -190,18 +238,30 @@ function scoreDocumentKeyword(doc, segments, parsedQuery, ftsHitSet) {
     Math.min(1.5, bestSegmentScore) * 1.5 +
     notesScore * 1.1 +
     pathScore * 0.9 +
-    (ftsHitSet.has(doc.id) ? 0.35 : 0);
+    bm25Score * 1.45;
 
   if (weighted <= 0) {
     return null;
   }
 
-  // Smoothly normalize to (0, 1]
+  // QMD-style optional disambiguation intent nudge (does not match on its own)
+  if (parsedIntent && parsedIntent.tokens.length > 0) {
+    const intentHay = `${doc.title} ${doc.summary} ${(doc.tags || []).join(" ")} ${outlineText}`;
+    const intentScore = scoreFieldMatch(intentHay, parsedIntent);
+    if (intentScore > 0) {
+      weighted += intentScore * 0.65;
+      reasons.push("intent");
+    }
+  }
+
+  // Smoothly normalize to (0, 1] with helpfulness feedback & mild usage popularity boost
   const feedbackBoost = Math.max(-0.08, Math.min(0.08, (doc.helpfulCount - doc.outdatedCount) * 0.015));
-  const normalized = Math.max(0.01, Math.min(1, 1 - Math.exp(-weighted / 3.4) + feedbackBoost));
+  const hitBoost = Math.min(0.04, Math.log1p(Number(doc.hitCount || 0)) * 0.012);
+  const normalized = Math.max(0.01, Math.min(1, 1 - Math.exp(-weighted / 3.6) + feedbackBoost + hitBoost));
 
   return {
     keywordScore: Number(normalized.toFixed(4)),
+    bm25Score: Number(bm25Score.toFixed(4)),
     rawWeighted: weighted,
     reasons,
     matchedProblem,
@@ -303,16 +363,23 @@ export async function searchKnowledgeBases(
   {
     query,
     kbIds = [],
+    roomId = "",
     mode = "auto", // auto | index | vector | hybrid
     topK = 6,
-    minScore = 0.05,
+    minScore = null,
     useRerank = true,
+    tags = [],
+    ext = "",
+    parseMode = "",
+    intent = "",
+    keywordWeight = null,
+    recordGaps = false,
+    trackHits = false,
     fetchImpl = fetch,
   } = {},
 ) {
   const cleanQuery = String(query ?? "").trim();
   const limit = Math.max(1, Math.min(30, Number(topK) || 6));
-  const threshold = Math.max(0, Math.min(1, Number(minScore ?? 0.05)));
 
   const targetKbs = kbIds.length
     ? kbIds.map((id) => store.getKnowledgeBase(id)).filter(Boolean)
@@ -320,13 +387,47 @@ export async function searchKnowledgeBases(
   const resolvedKbIds = targetKbs.map((kb) => kb.id);
   const kbMap = new Map(targetKbs.map((kb) => [kb.id, kb]));
 
+  const defaultMinFromKb =
+    targetKbs.length === 1 && Number.isFinite(targetKbs[0].defaultMinScore)
+      ? targetKbs[0].defaultMinScore
+      : 0.05;
+  const threshold = Math.max(
+    0,
+    Math.min(1, Number(minScore !== null && minScore !== undefined ? minScore : defaultMinFromKb)),
+  );
+  const effectiveKeywordWeight = Math.max(
+    0.05,
+    Math.min(
+      0.95,
+      Number(
+        keywordWeight !== null && keywordWeight !== undefined
+          ? keywordWeight
+          : targetKbs.length === 1 && Number.isFinite(targetKbs[0].keywordWeight)
+            ? targetKbs[0].keywordWeight
+            : 0.45,
+      ),
+    ),
+  );
+  const effectiveVectorWeight = Number((1 - effectiveKeywordWeight).toFixed(4));
+
+  const normalizedTagFilters = (Array.isArray(tags) ? tags : typeof tags === "string" ? tags.split(/[,，]+/u) : [])
+    .map((t) => String(t ?? "").trim().toLowerCase())
+    .filter(Boolean);
+  const normalizedExt = ext ? (String(ext).startsWith(".") ? String(ext).toLowerCase() : `.${String(ext).toLowerCase()}`) : "";
+  const normalizedParseMode =
+    parseMode === "index_only" || parseMode === "parsed_chunks" ? parseMode : "";
+  const cleanIntent = String(intent ?? "").trim();
+
   if (!cleanQuery || !resolvedKbIds.length) {
     return {
       query: cleanQuery,
+      intent: cleanIntent,
       effectiveMode: "index",
       usedEmbeddingModel: null,
       usedRerankModel: null,
       warning: null,
+      gapRecorded: false,
+      kbContexts: [],
       hits: [],
     };
   }
@@ -346,10 +447,26 @@ export async function searchKnowledgeBases(
     ? store.getDefaultModelProfile("rerank", { includeSecret: true })
     : null;
 
+  // Apply metadata pre-filtering (tags, ext, parseMode)
+  const allDocs = [];
+  for (const kbId of resolvedKbIds) {
+    for (const d of store.listDocuments(kbId, { includeDisabled: false, ext: normalizedExt })) {
+      if (normalizedParseMode && d.parseMode !== normalizedParseMode) continue;
+      if (normalizedTagFilters.length > 0) {
+        const docTagSet = new Set((d.tags || []).map((t) => t.toLowerCase()));
+        if (!normalizedTagFilters.some((tf) => docTagSet.has(tf))) continue;
+      }
+      allDocs.push(d);
+    }
+  }
+  const docMap = new Map(allDocs.map((d) => [d.id, d]));
+
   let warning = null;
   let vectorRows = [];
   if (embeddingProfile && mode !== "index") {
-    vectorRows = store.loadEmbeddingsForKbs(resolvedKbIds, embeddingProfile.fingerprint);
+    vectorRows = store
+      .loadEmbeddingsForKbs(resolvedKbIds, embeddingProfile.fingerprint)
+      .filter((row) => docMap.has(row.docId));
   }
 
   let effectiveMode = mode;
@@ -362,22 +479,17 @@ export async function searchKnowledgeBases(
     effectiveMode = "index";
   }
 
-  // 1. Keyword / External-Brain Index pass
+  // 1. Keyword / External-Brain Index + native FTS5 BM25 pass (single batched segment load)
   const parsedQuery = tokenizeQuery(cleanQuery);
-  const allDocs = [];
-  for (const kbId of resolvedKbIds) {
-    for (const d of store.listDocuments(kbId, { includeDisabled: false })) {
-      allDocs.push(d);
-    }
-  }
-  const docMap = new Map(allDocs.map((d) => [d.id, d]));
+  const parsedIntent = cleanIntent ? tokenizeQuery(cleanIntent) : null;
+  const segmentsByDoc = store.listSegmentsForKbs(resolvedKbIds, { enabledOnly: true });
 
   const keywordCandidates = new Map();
   if (effectiveMode === "index" || effectiveMode === "hybrid") {
-    const ftsHits = queryFtsDocIds(store.db, resolvedKbIds, parsedQuery.phrases);
+    const ftsScores = queryFtsBm25Scores(store.db, resolvedKbIds, parsedQuery.phrases);
     for (const doc of allDocs) {
-      const segs = store.listSegments(doc.id);
-      const scored = scoreDocumentKeyword(doc, segs, parsedQuery, ftsHits);
+      const segs = segmentsByDoc.get(doc.id) || [];
+      const scored = scoreDocumentKeyword(doc, segs, parsedQuery, ftsScores, parsedIntent);
       if (scored) {
         keywordCandidates.set(doc.id, scored);
       }
@@ -389,7 +501,8 @@ export async function searchKnowledgeBases(
   let usedEmbeddingModel = null;
   if ((effectiveMode === "vector" || effectiveMode === "hybrid") && embeddingProfile && vectorRows.length > 0) {
     try {
-      const [queryVec] = await embedTexts(embeddingProfile, [cleanQuery], { fetchImpl });
+      const embedQueryText = cleanIntent ? `${cleanQuery}\nIntent: ${cleanIntent}` : cleanQuery;
+      const [queryVec] = await embedTexts(embeddingProfile, [embedQueryText], { fetchImpl });
       usedEmbeddingModel = `${embeddingProfile.name} (${embeddingProfile.modelName})`;
       for (const row of vectorRows) {
         const sim = cosineSimilarity(queryVec, row.vector);
@@ -412,17 +525,17 @@ export async function searchKnowledgeBases(
       warning = `Embedding query failed (${err instanceof Error ? err.message : String(err)}); fell back to index search.`;
       if (effectiveMode === "vector") {
         effectiveMode = "index";
-        const ftsHits = queryFtsDocIds(store.db, resolvedKbIds, parsedQuery.phrases);
+        const ftsScores = queryFtsBm25Scores(store.db, resolvedKbIds, parsedQuery.phrases);
         for (const doc of allDocs) {
-          const segs = store.listSegments(doc.id);
-          const scored = scoreDocumentKeyword(doc, segs, parsedQuery, ftsHits);
+          const segs = segmentsByDoc.get(doc.id) || [];
+          const scored = scoreDocumentKeyword(doc, segs, parsedQuery, ftsScores, parsedIntent);
           if (scored) keywordCandidates.set(doc.id, scored);
         }
       }
     }
   }
 
-  // 3. Fuse rankings (RRF for hybrid, direct score for single-mode)
+  // 3. Fuse rankings (RRF + configurable keyword/vector weights for hybrid)
   const kwRanked = [...keywordCandidates.entries()].sort((a, b) => b[1].keywordScore - a[1].keywordScore);
   const vecRanked = [...vectorCandidates.entries()].sort((a, b) => b[1].vectorScore - a[1].vectorScore);
   const kwRankMap = new Map(kwRanked.map(([id], idx) => [id, idx + 1]));
@@ -445,7 +558,9 @@ export async function searchKnowledgeBases(
       const vecRank = vecRankMap.get(docId);
       const rrf = (kwRank ? 1 / (RRF_K + kwRank) : 0) + (vecRank ? 1 / (RRF_K + vecRank) : 0);
       const maxRrf = 2 / (RRF_K + 1);
-      const rawBlend = (kw?.keywordScore || 0) * 0.45 + (vec?.vectorScore || 0) * 0.55;
+      const rawBlend =
+        (kw?.keywordScore || 0) * effectiveKeywordWeight +
+        (vec?.vectorScore || 0) * effectiveVectorWeight;
       finalScore = Math.min(1, Number((rawBlend * 0.65 + (rrf / maxRrf) * 0.35).toFixed(4)));
     } else if (effectiveMode === "vector" && vec) {
       finalScore = vec.vectorScore;
@@ -464,20 +579,25 @@ export async function searchKnowledgeBases(
       kbId: doc.kbId,
       kbSlug: kb?.slug || "",
       kbName: kb?.name || "",
+      kbContext: kb?.agentContext || "",
       title: doc.title,
       sourceType: doc.sourceType,
       parseMode: doc.parseMode,
       ext: doc.ext,
       filePath: doc.filePath,
       status: doc.status,
+      version: doc.version || 1,
+      hitCount: doc.hitCount || 0,
       summary: doc.summary,
       tags: doc.tags,
+      links: doc.links || [],
       outline: doc.outline.slice(0, 12),
       problems: doc.problems.map((p) => p.question),
       matchedProblem: kw?.matchedProblem || null,
       matchedSegment: vec?.matchedSegment || kw?.matchedSegment || null,
       reasons,
       score: finalScore,
+      bm25Score: kw?.bm25Score ?? 0,
       keywordScore: kw?.keywordScore ?? 0,
       vectorScore: vec?.vectorScore ?? 0,
       rerankScore: null,
@@ -521,13 +641,49 @@ export async function searchKnowledgeBases(
     }
   }
 
+  const finalHits = topCandidates.slice(0, limit);
+
+  // 5. Knowledge gap detection & hit tracking (self-evolving knowledge loop)
+  let gapRecorded = false;
+  const bestScore = finalHits[0]?.score || 0;
+  if (recordGaps && (finalHits.length === 0 || bestScore < 0.22)) {
+    try {
+      store.recordSearchGap({
+        query: cleanQuery,
+        roomId,
+        kbIds: resolvedKbIds,
+        bestScore,
+      });
+      gapRecorded = true;
+    } catch {
+      // Non-fatal gap tracking failure
+    }
+  }
+  if (trackHits && finalHits.length > 0) {
+    try {
+      store.recordDocumentHits(finalHits.map((h) => h.docId));
+    } catch {
+      // Non-fatal hit tracking failure
+    }
+  }
+
+  // Collect distinct KB-level Agent Context guidance for hit KBs (QMD collection context pattern)
+  const hitKbIds = new Set(finalHits.map((h) => h.kbId));
+  const kbContexts = targetKbs
+    .filter((kb) => kb.agentContext && (hitKbIds.size === 0 || hitKbIds.has(kb.id)))
+    .map((kb) => ({ kbId: kb.id, kbSlug: kb.slug, kbName: kb.name, context: kb.agentContext }));
+
   return {
     query: cleanQuery,
+    intent: cleanIntent,
     effectiveMode,
     usedEmbeddingModel,
     usedRerankModel,
+    keywordWeight: effectiveKeywordWeight,
     warning,
-    hits: topCandidates.slice(0, limit),
+    gapRecorded,
+    kbContexts,
+    hits: finalHits,
   };
 }
 
@@ -538,6 +694,9 @@ export function formatSearchHitsMarkdown(result) {
   const lines = [
     `<external_brain_search query="${result.query.replace(/"/gu, "'")}" mode="${result.effectiveMode}" hits="${result.hits.length}">`,
   ];
+  if (result.intent) {
+    lines.push(`Intent: ${result.intent}`);
+  }
   if (result.usedEmbeddingModel) {
     lines.push(`Embedding: ${result.usedEmbeddingModel}`);
   }
@@ -547,8 +706,18 @@ export function formatSearchHitsMarkdown(result) {
   if (result.warning) {
     lines.push(`Note: ${result.warning}`);
   }
+  if (result.kbContexts?.length) {
+    lines.push("KB Context Guidance:");
+    for (const ctx of result.kbContexts) {
+      lines.push(`- [${ctx.kbName} (${ctx.kbSlug})]: ${ctx.context}`);
+    }
+  }
   if (!result.hits.length) {
-    lines.push("No matching external brain index entries found.");
+    lines.push(
+      result.gapRecorded
+        ? "No matching external brain index entries found (recorded as a knowledge gap for follow-up)."
+        : "No matching external brain index entries found.",
+    );
     lines.push("</external_brain_search>");
     return lines.join("\n");
   }
@@ -556,11 +725,12 @@ export function formatSearchHitsMarkdown(result) {
   for (let i = 0; i < result.hits.length; i += 1) {
     const h = result.hits[i];
     lines.push(
-      `\n${i + 1}. [${h.shortId}] **${h.title}** (KB: ${h.kbName} | score: ${h.score} | type: ${h.ext || h.sourceType} | mode: ${h.parseMode})`,
+      `\n${i + 1}. [${h.shortId}] **${h.title}** (KB: ${h.kbName} | score: ${h.score} | type: ${h.ext || h.sourceType} | mode: ${h.parseMode} | v${h.version || 1})`,
     );
     if (h.filePath) lines.push(`   - Path: \`${h.filePath}\``);
     if (h.summary) lines.push(`   - Summary: ${h.summary}`);
     if (h.tags?.length) lines.push(`   - Tags: ${h.tags.join(", ")}`);
+    if (h.links?.length) lines.push(`   - Links: ${h.links.slice(0, 6).map((l) => `[[${l}]]`).join(", ")}`);
     if (h.matchedProblem) lines.push(`   - Matched Question: ${h.matchedProblem}`);
     if (h.outline?.length) {
       const compactOutline = h.outline
@@ -576,7 +746,7 @@ export function formatSearchHitsMarkdown(result) {
     }
   }
   lines.push(
-    "\nTip: Call `kb_get_doc_index(doc)` for full outline/notes, `kb_read_content(doc)` for plain-text excerpts, or open `filePath` directly for unparsed PDFs/binaries.",
+    "\nTip: Call `kb_batch_get(docs)` to fetch multiple full cards at once, `kb_get_doc_index(doc)` for outlines & related links, `kb_read_content(doc)` for line-numbered text excerpts, or open `filePath` directly for unparsed PDFs.",
   );
   lines.push("</external_brain_search>");
   return lines.join("\n");

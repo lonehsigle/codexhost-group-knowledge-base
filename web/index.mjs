@@ -1,13 +1,14 @@
 /**
  * CodexHost Web host entry:
  * 1. Registers a pinned right-sidebar tab inside Group Chat (`api.rightSidebar.registerTab`)
- *    for in-place External Brain mounting, quick search, quick index/upload, and one-click MCP copy.
+ *    for in-place External Brain mounting, quick search, knowledge-gap alerts, quick index/upload, and one-click MCP copy.
  * 2. Registers a main primary sidebar entry (`api.panels.register({ placement: "main" })`)
  *    reusing the full cross-platform management page (`../page/index.mjs`).
  */
 
 import { mount as mountFullPage } from "../page/index.mjs";
 import { buildMcpSnippets, cleanJson, copyToClipboard, escapeHtml } from "../shared/format.mjs";
+import { createTranslator } from "../shared/i18n.mjs";
 
 const STRIP_ICON_SVG =
   "data:image/svg+xml," +
@@ -45,18 +46,60 @@ function detectLocale(doc) {
   return lang.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
 }
 
+function observeHostAppearance(doc, onChange) {
+  let scheme = detectColorScheme(doc);
+  let locale = detectLocale(doc);
+  const check = () => {
+    const nextScheme = detectColorScheme(doc);
+    const nextLocale = detectLocale(doc);
+    if (nextScheme !== scheme || nextLocale !== locale) {
+      scheme = nextScheme;
+      locale = nextLocale;
+      onChange({ colorScheme: scheme, locale });
+    }
+  };
+  const observer = new MutationObserver(check);
+  if (doc?.body) {
+    observer.observe(doc.body, {
+      attributes: true,
+      attributeFilter: ["data-ds-dark-theme", "class", "data-theme"],
+    });
+  }
+  if (doc?.documentElement) {
+    observer.observe(doc.documentElement, {
+      attributes: true,
+      attributeFilter: ["lang", "data-theme", "data-ds-dark-theme", "class"],
+    });
+  }
+  return () => observer.disconnect();
+}
+
 function mountRightSidebarView({ root, invoke, initialSessionId }) {
+  const doc = root.ownerDocument;
   const state = {
     sessionId: initialSessionId || "",
+    locale: detectLocale(doc),
+    colorScheme: detectColorScheme(doc),
     data: null,
     searchQuery: "",
     searchHits: null,
     quickOpen: false,
+    quickPrefillTitle: "",
+    quickPrefillProblems: "",
+    quickResolveGapId: "",
     toast: "",
     error: "",
   };
   let disposed = false;
   let toastTimer = null;
+
+  const t = (key) => createTranslator(state.locale)(key);
+
+  const stopAppearance = observeHostAppearance(doc, ({ colorScheme, locale }) => {
+    state.colorScheme = colorScheme;
+    state.locale = locale;
+    render();
+  });
 
   function showToast(msg) {
     if (disposed) return;
@@ -89,6 +132,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     const roomId = d?.roomId || "";
     const allKbs = d?.allKbs || [];
     const mountedIds = new Set(d?.mountedKbIds || []);
+    const openGaps = (d?.openGaps || []).slice(0, 3);
     const port = d?.mcp?.port || d?.settings?.mcpPort || 39745;
     const roomUrl = roomId
       ? `http://127.0.0.1:${port}/mcp/room/${encodeURIComponent(roomId)}`
@@ -102,23 +146,23 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     });
 
     root.innerHTML = `
-      <div class="ekb-side-root">
+      <div class="ekb-side-root" data-ekb-theme="${escapeHtml(state.colorScheme)}">
         <div class="ekb-side-header">
-          <h3 class="ekb-side-title">外脑知识库 (MCP)</h3>
-          <span class="ekb-side-badge">${d?.mode === "hybrid" ? "向量混合" : "零配置索引"}</span>
+          <h3 class="ekb-side-title">${escapeHtml(t("sidebar.title"))}</h3>
+          <span class="ekb-side-badge">${escapeHtml(d?.mode === "hybrid" ? t("sidebar.mode.hybrid") : t("sidebar.mode.indexOnly"))}</span>
         </div>
 
-        ${state.error ? `<div class="ekb-side-toast" style="background:#dc2626">${escapeHtml(state.error)}</div>` : ""}
+        ${state.error ? `<div class="ekb-side-toast" style="background:#dc2626;color:#ffffff">${escapeHtml(state.error)}</div>` : ""}
         ${state.toast ? `<div class="ekb-side-toast">${escapeHtml(state.toast)}</div>` : ""}
 
         <div class="ekb-side-section">
           <div class="ekb-side-sec-head">
-            <span>${d?.room ? `当前群：${escapeHtml(d.room.title)}` : "全部知识库作用域"}</span>
-            <button type="button" class="ekb-side-btn" data-side-refresh>刷新</button>
+            <span>${d?.room ? `${escapeHtml(t("sidebar.mounted"))}：${escapeHtml(d.room.title)}` : escapeHtml(t("sidebar.allScope"))}</span>
+            <button type="button" class="ekb-side-btn" data-side-refresh>${escapeHtml(t("btn.refresh"))}</button>
           </div>
           ${
             allKbs.length === 0
-              ? `<div class="ekb-side-muted">暂无知识库</div>`
+              ? `<div class="ekb-side-muted">${escapeHtml(t("sidebar.noKbs"))}</div>`
               : allKbs
                   .map((kb) => {
                     const checked = mountedIds.has(kb.id);
@@ -132,30 +176,30 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
                       }
                       <strong>${escapeHtml(kb.name)}</strong>
                     </span>
-                    <span class="ekb-side-muted">${kb.stats?.docCount || 0} 条</span>
+                    <span class="ekb-side-muted">${kb.stats?.docCount || 0} ${escapeHtml(t("sidebar.docsUnit"))}</span>
                   </label>
                 `;
                   })
                   .join("")
           }
           <div class="ekb-side-row" style="margin-top:2px">
-            <button type="button" class="ekb-side-btn ekb-side-btn-primary" data-side-copy-mcp>复制本群 MCP</button>
-            <button type="button" class="ekb-side-btn" data-side-copy-proto>复制群记忆协议</button>
+            <button type="button" class="ekb-side-btn ekb-side-btn-primary" data-side-copy-mcp>${escapeHtml(t("sidebar.copyMcp"))}</button>
+            <button type="button" class="ekb-side-btn" data-side-copy-proto>${escapeHtml(t("sidebar.copyProto"))}</button>
           </div>
         </div>
 
         <div class="ekb-side-section">
           <div class="ekb-side-sec-head">
-            <span>快速查外脑</span>
+            <span>${escapeHtml(t("sidebar.quickSearchTitle"))}</span>
           </div>
           <form data-side-search-form class="ekb-side-row">
-            <input class="ekb-side-input" style="flex:1" name="q" placeholder="搜标题/摘要/关联问题..." value="${escapeHtml(state.searchQuery)}" />
-            <button type="submit" class="ekb-side-btn">查</button>
+            <input class="ekb-side-input" style="flex:1" name="q" placeholder="${escapeHtml(t("sidebar.quickSearch"))}" value="${escapeHtml(state.searchQuery)}" />
+            <button type="submit" class="ekb-side-btn">${escapeHtml(t("sidebar.searchBtn"))}</button>
           </form>
           ${
             state.searchHits
               ? state.searchHits.length === 0
-                ? `<div class="ekb-side-muted">未命中索引卡</div>`
+                ? `<div class="ekb-side-muted">${escapeHtml(t("sidebar.noHits"))}</div>`
                 : state.searchHits
                     .map(
                       (h) => `
@@ -171,10 +215,33 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
           }
         </div>
 
+        ${
+          openGaps.length > 0
+            ? `
+          <div class="ekb-side-section">
+            <div class="ekb-side-sec-head">
+              <span>${escapeHtml(t("sidebar.gapsTitle"))}</span>
+              <span class="ekb-side-badge ekb-side-badge-amber">${d.openGaps.length}</span>
+            </div>
+            ${openGaps
+              .map(
+                (gap) => `
+              <div class="ekb-side-gap">
+                <span class="ekb-side-gap-text" title="${escapeHtml(gap.query)}">${escapeHtml(gap.query)} <span class="ekb-side-muted">×${gap.missCount}</span></span>
+                <button type="button" class="ekb-side-btn" data-side-fill-gap="${escapeHtml(gap.id)}" data-side-gap-query="${escapeHtml(gap.query)}">${escapeHtml(t("sidebar.gapFill"))}</button>
+              </div>
+            `,
+              )
+              .join("")}
+          </div>
+        `
+            : ""
+        }
+
         <div class="ekb-side-section">
           <div class="ekb-side-sec-head">
-            <span>原地快捷建索引（PDF 零解析）</span>
-            <button type="button" class="ekb-side-btn" data-side-toggle-quick>${state.quickOpen ? "收起" : "展开"}</button>
+            <span>${escapeHtml(t("sidebar.quickIndexTitle"))}</span>
+            <button type="button" class="ekb-side-btn" data-side-toggle-quick>${escapeHtml(state.quickOpen ? t("sidebar.collapse") : t("sidebar.expand"))}</button>
           </div>
           ${
             state.quickOpen
@@ -185,14 +252,14 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
                   .map((k) => `<option value="${escapeHtml(k.id)}">${escapeHtml(k.name)}</option>`)
                   .join("")}
               </select>
-              <input class="ekb-side-input" name="filePath" placeholder="本地 PDF / MD 绝对路径（可选）" />
-              <input class="ekb-side-input" name="title" placeholder="索引标题（留空自动取文件名）" />
-              <textarea class="ekb-side-textarea" name="summary" rows="2" placeholder="一句话说明这份资料适合什么时候查"></textarea>
-              <input class="ekb-side-input" name="problems" placeholder="关联问题（逗号分隔，提升召回）" />
-              <button type="submit" class="ekb-side-btn ekb-side-btn-primary">以索引形式新建</button>
+              <input class="ekb-side-input" name="filePath" placeholder="${escapeHtml(t("sidebar.pathPlaceholder"))}" />
+              <input class="ekb-side-input" name="title" value="${escapeHtml(state.quickPrefillTitle)}" placeholder="${escapeHtml(t("sidebar.titlePlaceholder"))}" />
+              <textarea class="ekb-side-textarea" name="summary" rows="2" placeholder="${escapeHtml(t("sidebar.summaryPlaceholder"))}"></textarea>
+              <input class="ekb-side-input" name="problems" value="${escapeHtml(state.quickPrefillProblems)}" placeholder="${escapeHtml(t("sidebar.problemsPlaceholder"))}" />
+              <button type="submit" class="ekb-side-btn ekb-side-btn-primary">${escapeHtml(t("sidebar.quickIndex"))}</button>
             </form>
           `
-              : `<div class="ekb-side-muted">支持直接登记本地 PDF/MD 路径为外脑索引卡，复杂资料请在主页面使用「会话协助导入」。</div>`
+              : `<div class="ekb-side-muted">${escapeHtml(t("sidebar.quickHint"))}</div>`
           }
         </div>
       </div>
@@ -201,15 +268,32 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     root.querySelector("[data-side-refresh]")?.addEventListener("click", () => void refresh());
     root.querySelector("[data-side-copy-mcp]")?.addEventListener("click", async () => {
       await copyToClipboard(snippets.codex);
-      showToast("已复制本群 Codex MCP 配置");
+      showToast(t("sidebar.toastMcp"));
     });
     root.querySelector("[data-side-copy-proto]")?.addEventListener("click", async () => {
       await copyToClipboard(snippets.protocol);
-      showToast("已复制群记忆外脑协作规范");
+      showToast(t("sidebar.toastProto"));
     });
     root.querySelector("[data-side-toggle-quick]")?.addEventListener("click", () => {
       state.quickOpen = !state.quickOpen;
+      if (!state.quickOpen) {
+        state.quickPrefillTitle = "";
+        state.quickPrefillProblems = "";
+        state.quickResolveGapId = "";
+      }
       render();
+    });
+
+    root.querySelectorAll("[data-side-fill-gap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const gapId = btn.getAttribute("data-side-fill-gap") || "";
+        const q = btn.getAttribute("data-side-gap-query") || "";
+        state.quickOpen = true;
+        state.quickResolveGapId = gapId;
+        state.quickPrefillTitle = q;
+        state.quickPrefillProblems = q;
+        render();
+      });
     });
 
     root.querySelectorAll("[data-side-bind]").forEach((cb) => {
@@ -221,7 +305,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
           await invoke("room.unbindKb", { roomId, kbId });
         }
         await refresh();
-        showToast(cb.checked ? "已挂载到当前群" : "已取消挂载");
+        showToast(cb.checked ? t("sidebar.toastBound") : t("sidebar.toastUnbound"));
       });
     });
 
@@ -238,9 +322,14 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
         query: q,
         roomId: roomId || undefined,
         topK: 5,
+        recordGaps: true,
       });
       state.searchHits = res.hits || [];
-      render();
+      if (res.gapRecorded) {
+        await refresh();
+      } else {
+        render();
+      }
     });
 
     root.querySelector("[data-side-quick-form]")?.addEventListener("submit", async (e) => {
@@ -253,11 +342,18 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
         filePath,
         title: String(fd.get("title") || "").trim(),
         summary: String(fd.get("summary") || "").trim(),
-        problems: String(fd.get("problems") || "").split(/[,，]/u).map((s) => s.trim()).filter(Boolean),
+        problems: String(fd.get("problems") || "")
+          .split(/[,，]/u)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        resolveGapId: state.quickResolveGapId || undefined,
       });
       state.quickOpen = false;
+      state.quickPrefillTitle = "";
+      state.quickPrefillProblems = "";
+      state.quickResolveGapId = "";
       await refresh();
-      showToast("已新建外脑索引卡");
+      showToast(t("sidebar.toastCreated"));
     });
   }
 
@@ -273,6 +369,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     refresh,
     dispose() {
       disposed = true;
+      stopAppearance();
       if (toastTimer) clearTimeout(toastTimer);
       root.replaceChildren();
     },
@@ -334,33 +431,23 @@ export function activate(api) {
         let currentScheme = detectColorScheme(doc);
         let currentLocale = detectLocale(doc);
 
-        const syncAppearance = () => {
-          const nextScheme = detectColorScheme(doc);
-          if (nextScheme !== currentScheme) {
-            currentScheme = nextScheme;
+        const stopAppearance = observeHostAppearance(doc, ({ colorScheme, locale }) => {
+          if (colorScheme !== currentScheme) {
+            currentScheme = colorScheme;
             for (const fn of schemeListeners) fn(currentScheme);
           }
-          const nextLocale = detectLocale(doc);
-          if (nextLocale !== currentLocale) {
-            currentLocale = nextLocale;
+          if (locale !== currentLocale) {
+            currentLocale = locale;
             for (const fn of localeListeners) fn(currentLocale);
           }
-        };
-
-        const observer = new MutationObserver(syncAppearance);
-        if (doc?.body) {
-          observer.observe(doc.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "class", "data-theme"] });
-        }
-        if (doc?.documentElement) {
-          observer.observe(doc.documentElement, { attributes: true, attributeFilter: ["lang", "data-theme", "data-ds-dark-theme", "class"] });
-        }
+        });
 
         let unmountFn = null;
         let disposed = false;
         const cleanup = () => {
           if (disposed) return;
           disposed = true;
-          observer.disconnect();
+          stopAppearance();
           schemeListeners.clear();
           localeListeners.clear();
           unmountFn?.();

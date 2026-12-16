@@ -26,11 +26,19 @@ const MAX_BATCH_SIZE = 32;
 const MAX_HTTP_SESSIONS = 1024;
 const MAX_SSE_CLIENTS = 64;
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: "kb_list",
     description:
-      "List mounted External Brain knowledge bases visible to the current group chat room (or all knowledge bases if unscoped), including document counts, scope, and whether vector hybrid retrieval or zero-config index mode is active.",
+      "List mounted External Brain knowledge bases visible to the current group chat room (or all knowledge bases if unscoped), including document counts, scope, agent context guidance, and whether vector hybrid retrieval or zero-config index mode is active.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -46,7 +54,8 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "kb_search",
     description:
-      "Search External Brain knowledge bases mounted to this group chat. Works in Zero-Config External Brain Index mode (searching titles, summaries, outlines, tags, MaxKB-style related problems, notes) and upgrades automatically to hybrid vector + rerank search when models are configured. Returns compact index hits with local filePath pointers so you can read original PDFs/Markdowns on demand.",
+      "Search External Brain knowledge bases mounted to this group chat. Works in Zero-Config External Brain Index mode (FTS5 BM25 + multilingual scoring across titles, summaries, outlines, tags, MaxKB-style related problems, notes) and upgrades automatically to hybrid vector + RRF + rerank search when models are configured. Automatically tracks knowledge gaps when queries miss.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -54,10 +63,34 @@ export const MCP_TOOL_DEFINITIONS = [
         roomId: { type: "string", description: "Optional group room UUID to scope search to its mounted KBs." },
         threadId: { type: "string", description: "Optional native Thread ID to auto-resolve the group room." },
         kb: { type: "string", description: "Optional specific knowledge base ID or slug filter." },
+        intent: {
+          type: "string",
+          description: "Optional disambiguation context (QMD-style) nudging ranking without excluding results.",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional metadata tag filter (matches documents carrying any of these tags).",
+        },
+        ext: {
+          type: "string",
+          description: "Optional file extension filter (e.g. '.pdf', '.md').",
+        },
+        parseMode: {
+          type: "string",
+          enum: ["index_only", "parsed_chunks"],
+          description: "Optional filter by document parse mode.",
+        },
         mode: {
           type: "string",
           enum: ["auto", "index", "vector", "hybrid"],
           description: "Retrieval mode (default 'auto').",
+        },
+        minScore: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Minimum relevance threshold 0..1.",
         },
         topK: { type: "integer", minimum: 1, maximum: 20, description: "Max hits to return (default 6)." },
       },
@@ -69,6 +102,7 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "kb_list_docs",
     description:
       "Browse indexed documents (PDF, Markdown, directories, URLs, notes) inside mounted External Brain knowledge bases with optional tag, extension, or keyword filter.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -86,7 +120,8 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "kb_get_doc_index",
     description:
-      "Get the full External Brain Index Card of a single document (summary, full chapter/page outline, related problems, notes, parseMode, health status, and exact local filePath).",
+      "Get the full External Brain Index Card of a single document (summary, full chapter/page outline, related problems, notes, wikilinks/backlinks/related docs, version, hit stats, and exact local filePath).",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -99,16 +134,56 @@ export const MCP_TOOL_DEFINITIONS = [
     },
   },
   {
-    name: "kb_read_content",
+    name: "kb_batch_get",
     description:
-      "Read a bounded excerpt of an indexed plain-text / Markdown / note document by heading or line range. For unparsed PDFs or binary files, returns the exact local filePath and page/chapter outline so you can open the file directly with your native reading tools.",
+      "Batch retrieve up to 10 External Brain Index Cards in one round-trip (inspired by QMD multi_get), optionally including bounded plain-text excerpts.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
-        doc: { type: "string", description: "Document UUID or shortId." },
+        docs: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: 10,
+          description: "Array of document UUIDs or shortIds (e.g. ['doc-a1b2c3', 'doc-d4e5f6']).",
+        },
+        includeContent: {
+          type: "boolean",
+          description: "If true, also include a bounded plain-text excerpt for Markdown/text/note docs (PDFs still return path/outline).",
+        },
+        maxLines: {
+          type: "integer",
+          minimum: 10,
+          maximum: 120,
+          description: "Max lines per document when includeContent is true (default 60).",
+        },
+        roomId: { type: "string", description: "Optional group room UUID for scope check." },
+        threadId: { type: "string", description: "Optional native Thread ID for scope check." },
+      },
+      required: ["docs"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_read_content",
+    description:
+      "Read a bounded excerpt of an indexed plain-text / Markdown / note document by heading or line range (supports 'doc-abc123:20:60' shorthand and line numbers by default). For unparsed PDFs or binary files, returns the exact local filePath and page/chapter outline so you can open the file directly with your native reading tools.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc: {
+          type: "string",
+          description: "Document UUID or shortId, optionally with ':startLine' or ':startLine:maxLines' suffix.",
+        },
         heading: { type: "string", description: "Optional Markdown heading substring to jump to." },
         startLine: { type: "integer", minimum: 1, description: "1-based start line (default 1)." },
         maxLines: { type: "integer", minimum: 10, maximum: 300, description: "Max lines to read (default 120)." },
+        lineNumbers: {
+          type: "boolean",
+          description: "Prefix each returned line with its 1-based line number (default true).",
+        },
         roomId: { type: "string", description: "Optional group room UUID for scope check." },
         threadId: { type: "string", description: "Optional native Thread ID for scope check." },
       },
@@ -119,7 +194,13 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "kb_upsert_index",
     description:
-      "Create or update an External Brain Index Card in a writable knowledge base (saves files as index cards without heavy parsing, and mirrors to .index.md). Use this to contribute distilled documentation pointers or notes back into the shared External Brain.",
+      "Create or update an External Brain Index Card in a writable knowledge base (saves files as index cards without heavy parsing, mirrors to .index.md, keeps revision history, and guards against duplicate entries unless force=true). Supports [[wikilinks]] in summary/notes.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -134,7 +215,7 @@ export const MCP_TOOL_DEFINITIONS = [
           description: "Source pointer type (default 'file_ref' if filePath given, else 'note').",
         },
         filePath: { type: "string", description: "Local absolute file/directory path or URL." },
-        summary: { type: "string", description: "Concise summary of what this resource covers." },
+        summary: { type: "string", description: "Concise summary of what this resource covers (supports [[wikilinks]])." },
         outline: {
           type: "array",
           description: "Optional chapter/page map items: { title, level?, hint? } or strings.",
@@ -159,8 +240,16 @@ export const MCP_TOOL_DEFINITIONS = [
           description: "MaxKB-style related questions that should trigger this document.",
         },
         tags: { type: "array", items: { type: "string" }, description: "Topic tags." },
-        notes: { type: "string", description: "Caveats, key excerpts, or full note body." },
+        notes: { type: "string", description: "Caveats, key excerpts, [[wikilinks]], or full note body." },
         actor: { type: "string", description: "Caller handle or agent name (e.g. '@architect')." },
+        force: {
+          type: "boolean",
+          description: "Set true to bypass duplicate detection when intentionally creating a similar card.",
+        },
+        resolveGapId: {
+          type: "string",
+          description: "Optional knowledge gap ID (from kb_get_gaps) to mark resolved upon saving.",
+        },
       },
       additionalProperties: false,
     },
@@ -168,14 +257,41 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "kb_feedback",
     description:
-      "Record helpful or outdated feedback on an External Brain document index to improve ranking and alert humans when a pointer needs refreshing.",
+      "Record helpful or outdated feedback (with optional comment) on an External Brain document index to improve ranking and alert humans when a pointer needs refreshing.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
         doc: { type: "string", description: "Document UUID or shortId." },
         kind: { type: "string", enum: ["helpful", "outdated"], description: "Feedback type." },
+        comment: { type: "string", description: "Optional brief note explaining why it helped or is outdated." },
       },
       required: ["doc", "kind"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_get_gaps",
+    description:
+      "List recent unanswered or low-confidence search queries (knowledge gaps) recorded for this group chat or knowledge base so agents and humans know what documentation indexes to add next.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        roomId: { type: "string", description: "Optional group room UUID." },
+        threadId: { type: "string", description: "Optional native Thread ID." },
+        status: {
+          type: "string",
+          enum: ["open", "resolved", "dismissed", "all"],
+          description: "Filter by gap status (default 'open').",
+        },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Max gaps to return (default 15)." },
+      },
       additionalProperties: false,
     },
   },
@@ -241,17 +357,46 @@ function parseScopedRoute(pathname) {
   if (pathname === "/health" || pathname === "/health/") {
     return { kind: "health", scopeType: "all", scopeId: null };
   }
+  if (pathname === "/query" || pathname === "/query/" || pathname === "/search" || pathname === "/search/") {
+    return { kind: "query", scopeType: "all", scopeId: null };
+  }
+  const queryRoomMatch = /^\/query\/room\/([^/]+)\/?$/u.exec(pathname);
+  if (queryRoomMatch) {
+    return { kind: "query", scopeType: "room", scopeId: decodeURIComponent(queryRoomMatch[1]).toLowerCase() };
+  }
   return { kind: "not_found", scopeType: "all", scopeId: null };
 }
 
-function formatDocCardMarkdown(doc, kbName = "") {
+function parseDocLineSelector(rawDoc) {
+  const text = String(rawDoc ?? "").trim();
+  const match = /^([^:\s]+):(\d+)(?::(\d+))?$/u.exec(text);
+  if (!match) return { doc: text, startLine: null, maxLines: null };
+  return {
+    doc: match[1],
+    startLine: Math.max(1, Number(match[2]) || 1),
+    maxLines: match[3] ? Math.max(10, Math.min(300, Number(match[3]) || 120)) : null,
+  };
+}
+
+function formatWithLineNumbers(content, startLine = 1, enabled = true) {
+  if (!enabled) return String(content ?? "");
+  const lines = String(content ?? "").split("\n");
+  const maxWidth = String(startLine + Math.max(0, lines.length - 1)).length;
+  return lines
+    .map((line, idx) => `${String(startLine + idx).padStart(maxWidth, " ")} | ${line}`)
+    .join("\n");
+}
+
+function formatDocCardMarkdown(doc, kbName = "", { kbContext = "", related = null } = {}) {
   const lines = [
     `# [${doc.shortId}] ${doc.title}`,
     `- **Knowledge Base**: ${kbName || doc.kbId}`,
-    `- **Type**: ${doc.ext || doc.sourceType} | **Source**: ${doc.sourceType} | **Parse Mode**: ${doc.parseMode} | **Status**: ${doc.status}`,
+    `- **Type**: ${doc.ext || doc.sourceType} | **Source**: ${doc.sourceType} | **Parse Mode**: ${doc.parseMode} | **Status**: ${doc.status} | **Ver**: v${doc.version || 1} | **Hits**: ${doc.hitCount || 0}`,
   ];
+  if (kbContext) lines.push(`- **KB Context**: ${kbContext}`);
   if (doc.filePath) lines.push(`- **Local Path**: \`${doc.filePath}\``);
   if (doc.tags?.length) lines.push(`- **Tags**: ${doc.tags.join(", ")}`);
+  if (doc.lastFeedbackNote) lines.push(`- **Last Feedback**: ${doc.lastFeedbackNote}`);
   if (doc.summary) lines.push("", "## Summary", doc.summary);
   if (doc.outline?.length) {
     lines.push("", "## Outline / Page Map");
@@ -265,6 +410,18 @@ function formatDocCardMarkdown(doc, kbName = "") {
     for (const p of doc.problems) lines.push(`- ${p.question}`);
   }
   if (doc.notes) lines.push("", "## Notes", doc.notes);
+  if (related) {
+    const linkLines = [];
+    for (const r of related.outgoing || []) linkLines.push(`- [-> [[${r.shortId}]]] ${r.title}`);
+    for (const r of related.backlinks || []) linkLines.push(`- [<- backlink ${r.shortId}] ${r.title}`);
+    for (const r of related.related || []) {
+      if (linkLines.some((l) => l.includes(r.shortId))) continue;
+      linkLines.push(`- [related ${r.shortId}] ${r.title}${r.sharedTags?.length ? ` (#${r.sharedTags.join(", #")})` : ""}`);
+    }
+    if (linkLines.length) {
+      lines.push("", "## Related Index Cards", ...linkLines.slice(0, 8));
+    }
+  }
   return lines.join("\n");
 }
 
@@ -289,6 +446,7 @@ export class McpKnowledgeServer {
       port: this.port,
       url: base ? `${base}/mcp` : null,
       sseUrl: base ? `${base}/sse` : null,
+      queryUrl: base ? `${base}/query` : null,
       roomUrlTemplate: base ? `${base}/mcp/room/<roomId>` : null,
       kbUrlTemplate: base ? `${base}/mcp/kb/<kbSlug>` : null,
       hasToken: Boolean(this.token),
@@ -410,6 +568,57 @@ export class McpKnowledgeServer {
     if (route.kind === "not_found") {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    // Lightweight direct HTTP JSON search endpoint (QMD-style POST /query)
+    if (route.kind === "query") {
+      if (req.method !== "POST") {
+        res.writeHead(405, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed; use POST /query" }));
+        return;
+      }
+      let body;
+      try {
+        body = (await this.#readBodyJson(req)) || {};
+      } catch (err) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: err.message }));
+        return;
+      }
+      const query = String(body.query ?? "").trim();
+      if (!query) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "query is required" }));
+        return;
+      }
+      try {
+        const { roomId, kbs } = await this.#resolveVisibleScope(body, {
+          scopeType: route.scopeType,
+          scopeId: route.scopeId,
+        });
+        const result = await searchKnowledgeBases(this.store, {
+          query,
+          kbIds: kbs.map((k) => k.id),
+          roomId: roomId || "",
+          mode: body.mode || "auto",
+          topK: body.topK || body.limit || 6,
+          minScore: body.minScore,
+          tags: body.tags || [],
+          ext: body.ext || "",
+          parseMode: body.parseMode || "",
+          intent: body.intent || "",
+          useRerank: body.rerank !== false && body.useRerank !== false,
+          recordGaps: body.recordGaps !== false,
+          trackHits: body.trackHits !== false,
+          fetchImpl: this.fetchImpl,
+        });
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(toJsonSafe({ roomId, ...result })));
+      } catch (err) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      }
       return;
     }
 
@@ -583,7 +792,7 @@ export class McpKnowledgeServer {
               resources: { subscribe: false, listChanged: false },
             },
             instructions:
-              "External Brain Knowledge Base MCP. Call kb_list to inspect mounted knowledge bases, kb_search to find index cards/chunks, kb_get_doc_index for full outlines & local filePath pointers, and kb_read_content for plain-text excerpts. For unparsed PDFs, open the returned filePath directly.",
+              "External Brain Knowledge Base MCP. Call kb_list to inspect mounted KBs and context guidance, kb_search (supports tags/ext/intent filters) to find index cards/chunks, kb_batch_get to fetch multiple cards in one turn, kb_get_doc_index for outlines & wikilink backlinks, kb_read_content for line-numbered text excerpts, and kb_get_gaps to inspect unanswered queries. For unparsed PDFs, open the returned filePath directly.",
           };
           break;
         }
@@ -714,7 +923,7 @@ export class McpKnowledgeServer {
           `Mounted Knowledge Bases (${kbs.length}):`,
           ...kbs.map(
             (k) =>
-              `- [${k.slug}] **${k.name}** (${k.scope}, docs=${k.stats.enabledCount}/${k.stats.docCount}, writable=${k.allowAgentWrite})${k.description ? ` — ${k.description}` : ""}`,
+              `- [${k.slug}] **${k.name}** (${k.scope}, docs=${k.stats.enabledCount}/${k.stats.docCount}, writable=${k.allowAgentWrite})${k.description ? ` — ${k.description}` : ""}${k.agentContext ? `\n  Context: ${k.agentContext}` : ""}`,
           ),
         ];
         return {
@@ -725,6 +934,7 @@ export class McpKnowledgeServer {
             mode: defaultEmb ? "hybrid" : "index",
             embeddingModel: defaultEmb?.modelName || null,
             rerankModel: defaultRerank?.modelName || null,
+            openGapCount: this.store.listSearchGaps({ status: "open", roomId: roomId || null, limit: 50 }).length,
             knowledgeBases: kbs,
           }),
         };
@@ -737,8 +947,16 @@ export class McpKnowledgeServer {
         const result = await searchKnowledgeBases(this.store, {
           query,
           kbIds: kbs.map((k) => k.id),
+          roomId: roomId || "",
           mode: args.mode || "auto",
           topK: args.topK || 6,
+          minScore: args.minScore,
+          tags: args.tags || [],
+          ext: args.ext || "",
+          parseMode: args.parseMode || "",
+          intent: args.intent || "",
+          recordGaps: true,
+          trackHits: true,
           fetchImpl: this.fetchImpl,
         });
         return {
@@ -785,26 +1003,103 @@ export class McpKnowledgeServer {
           return fail(`Document '${doc.shortId}' is outside this MCP endpoint's mounted scope`);
         }
         const kb = this.store.getKnowledgeBase(doc.kbId);
+        const related = this.store.getRelatedDocuments(doc.id, {
+          kbIds: kbs.map((k) => k.id),
+          limit: 6,
+        });
+        this.store.recordDocumentHits([doc.id]);
         return {
-          content: [{ type: "text", text: formatDocCardMarkdown(doc, kb?.name || "") }],
-          structuredContent: toJsonSafe({ kbSlug: kb?.slug || "", kbName: kb?.name || "", document: doc }),
+          content: [
+            {
+              type: "text",
+              text: formatDocCardMarkdown(doc, kb?.name || "", {
+                kbContext: kb?.agentContext || "",
+                related,
+              }),
+            },
+          ],
+          structuredContent: toJsonSafe({
+            kbSlug: kb?.slug || "",
+            kbName: kb?.name || "",
+            kbContext: kb?.agentContext || "",
+            document: doc,
+            related,
+          }),
+        };
+      }
+
+      if (name === "kb_batch_get") {
+        const selectors = Array.isArray(args.docs) ? args.docs.slice(0, 10) : [];
+        if (!selectors.length) return fail("docs array (1-10 doc IDs/shortIds) is required");
+        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
+        const visibleKbIds = new Set(kbs.map((k) => k.id));
+        const includeContent = args.includeContent === true;
+        const maxLines = Math.max(10, Math.min(120, Number(args.maxLines) || 60));
+
+        const sections = [];
+        const items = [];
+        const missing = [];
+        const hitDocIds = [];
+
+        for (const sel of selectors) {
+          const parsedSel = parseDocLineSelector(sel);
+          const doc = this.store.getDocument(parsedSel.doc, { includeSegments: false });
+          if (!doc) {
+            missing.push(String(sel));
+            continue;
+          }
+          if (hardScoped && !visibleKbIds.has(doc.kbId)) {
+            missing.push(`${sel} (out of scope)`);
+            continue;
+          }
+          const kb = this.store.getKnowledgeBase(doc.kbId);
+          hitDocIds.push(doc.id);
+          let excerpt = null;
+          if (includeContent) {
+            excerpt = await this.store
+              .readDocumentExcerpt(doc.id, {
+                startLine: parsedSel.startLine || 1,
+                maxLines: parsedSel.maxLines || maxLines,
+              })
+              .catch(() => null);
+          }
+          let md = formatDocCardMarkdown(doc, kb?.name || "", { kbContext: kb?.agentContext || "" });
+          if (excerpt?.readableAsText && excerpt.content) {
+            md += `\n\n## Excerpt (L${excerpt.startLine}-L${excerpt.endLine}/${excerpt.totalLines})\n\`\`\`\n${formatWithLineNumbers(excerpt.content, excerpt.startLine, true)}\n\`\`\``;
+          }
+          sections.push(md);
+          items.push({ kbSlug: kb?.slug || "", kbName: kb?.name || "", document: doc, excerpt });
+        }
+
+        if (hitDocIds.length) this.store.recordDocumentHits(hitDocIds);
+        if (missing.length) {
+          sections.push(`\n> Skipped / not found: ${missing.join(", ")}`);
+        }
+        return {
+          content: [{ type: "text", text: sections.join("\n\n---\n\n") || "No matching documents found." }],
+          structuredContent: toJsonSafe({ count: items.length, items, missing }),
         };
       }
 
       if (name === "kb_read_content") {
-        const doc = this.store.getDocument(args.doc);
+        const parsedSel = parseDocLineSelector(args.doc);
+        const doc = this.store.getDocument(parsedSel.doc);
         if (!doc) return fail(`Document '${args.doc}' not found`);
         const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
         if (hardScoped && !kbs.some((k) => k.id === doc.kbId)) {
           return fail(`Document '${doc.shortId}' is outside this MCP endpoint's mounted scope`);
         }
+        const effectiveStart = Number(args.startLine) || parsedSel.startLine || 1;
+        const effectiveMax = Number(args.maxLines) || parsedSel.maxLines || 120;
+        const showLineNumbers = args.lineNumbers !== false;
         const excerpt = await this.store.readDocumentExcerpt(doc.id, {
           heading: args.heading || "",
-          startLine: args.startLine || 1,
-          maxLines: args.maxLines || 120,
+          startLine: effectiveStart,
+          maxLines: effectiveMax,
         });
+        this.store.recordDocumentHits([doc.id]);
         const text = excerpt.readableAsText
-          ? `# ${excerpt.title} (${excerpt.shortId}, L${excerpt.startLine}-L${excerpt.endLine}/${excerpt.totalLines})\nPath: \`${excerpt.filePath}\`\n\n${excerpt.content}`
+          ? `# ${excerpt.title} (${excerpt.shortId}, L${excerpt.startLine}-L${excerpt.endLine}/${excerpt.totalLines})\nPath: \`${excerpt.filePath}\`\n\n${formatWithLineNumbers(excerpt.content, excerpt.startLine, showLineNumbers)}`
           : `# ${excerpt.title} (${excerpt.shortId})\n${excerpt.hint}\nPath: \`${excerpt.filePath}\`\n${
               excerpt.outline?.length
                 ? `Outline:\n${excerpt.outline.map((o) => `- ${o.hint ? `[${o.hint}] ` : ""}${o.title}`).join("\n")}`
@@ -812,7 +1107,7 @@ export class McpKnowledgeServer {
             }`;
         return {
           content: [{ type: "text", text }],
-          structuredContent: toJsonSafe(excerpt),
+          structuredContent: toJsonSafe({ ...excerpt, lineNumbers: showLineNumbers }),
         };
       }
 
@@ -836,10 +1131,25 @@ export class McpKnowledgeServer {
             tags: args.tags,
             notes: args.notes,
             filePath: args.filePath,
+            actor: args.actor || "agent",
+            revisionNote: "Updated via MCP kb_upsert_index",
           });
+          if (args.resolveGapId) {
+            try {
+              this.store.updateSearchGapStatus(args.resolveGapId, {
+                status: "resolved",
+                resolvedDocId: updated.id,
+              });
+            } catch {
+              // ignore unknown gap id
+            }
+          }
           return {
             content: [
-              { type: "text", text: `Updated External Brain index [${updated.shortId}] **${updated.title}** in '${kb.name}'.` },
+              {
+                type: "text",
+                text: `Updated External Brain index [${updated.shortId}] **${updated.title}** (v${updated.version}) in '${kb.name}'.`,
+              },
             ],
             structuredContent: toJsonSafe({ action: "updated", document: updated }),
           };
@@ -853,6 +1163,33 @@ export class McpKnowledgeServer {
         if (!targetKb) return fail("No writable target knowledge base found");
         if (!targetKb.allowAgentWrite) {
           return fail(`Knowledge base '${targetKb.name}' does not allow agent writes.`);
+        }
+
+        // Duplicate guard inspired by kb-server (skip when force=true)
+        if (args.force !== true) {
+          const dupes = this.store.findPotentialDuplicates({
+            kbId: targetKb.id,
+            title: args.title || "",
+            filePath: args.filePath || "",
+          });
+          if (dupes.length > 0) {
+            const listStr = dupes
+              .map((d) => `- [${d.shortId}] ${d.title} (${d.reason}, sim=${d.similarity})`)
+              .join("\n");
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Possible duplicate index card(s) already exist in '${targetKb.name}':\n${listStr}\n\nPass \`doc: "${dupes[0].shortId}"\` to update the existing card (preserving revision history), or pass \`force: true\` to create a separate card anyway.`,
+                },
+              ],
+              structuredContent: toJsonSafe({
+                action: "duplicate_blocked",
+                kbSlug: targetKb.slug,
+                possibleDuplicates: dupes,
+              }),
+            };
+          }
         }
 
         const sourceType =
@@ -869,6 +1206,17 @@ export class McpKnowledgeServer {
           notes: args.notes || "",
           createdBy: args.actor || "agent",
         });
+
+        if (args.resolveGapId) {
+          try {
+            this.store.updateSearchGapStatus(args.resolveGapId, {
+              status: "resolved",
+              resolvedDocId: created.id,
+            });
+          } catch {
+            // ignore unknown gap id
+          }
+        }
 
         // Auto-embed index card silently if default embedding profile is configured
         if (this.store.getDefaultModelProfile("embedding")) {
@@ -887,15 +1235,38 @@ export class McpKnowledgeServer {
       }
 
       if (name === "kb_feedback") {
-        const updated = this.store.recordDocumentFeedback(args.doc, args.kind);
+        const updated = this.store.recordDocumentFeedback(args.doc, args.kind, args.comment || "");
         return {
           content: [
             {
               type: "text",
-              text: `Recorded '${args.kind}' feedback for [${updated.shortId}] ${updated.title} (helpful=${updated.helpfulCount}, outdated=${updated.outdatedCount}).`,
+              text: `Recorded '${args.kind}' feedback for [${updated.shortId}] ${updated.title} (helpful=${updated.helpfulCount}, outdated=${updated.outdatedCount})${args.comment ? ` — "${args.comment}"` : ""}.`,
             },
           ],
           structuredContent: toJsonSafe(updated),
+        };
+      }
+
+      if (name === "kb_get_gaps") {
+        const { roomId } = await this.#resolveVisibleScope(args, routeScope);
+        const gaps = this.store.listSearchGaps({
+          status: args.status || "open",
+          roomId: roomId || null,
+          limit: args.limit || 15,
+        });
+        const lines = gaps.length
+          ? [
+              `Recorded Knowledge Gaps (${gaps.length}, status=${args.status || "open"}):`,
+              ...gaps.map(
+                (g, i) =>
+                  `${i + 1}. "${g.query}" (misses=${g.missCount}, bestScore=${g.bestScore}, id=${g.id}, lastSeen=${g.lastSeenAt})`,
+              ),
+              "\nTip: Use `kb_upsert_index(..., resolveGapId)` to fill a gap and mark it resolved.",
+            ]
+          : ["No recorded knowledge gaps matching the filter."];
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: toJsonSafe({ roomId, count: gaps.length, gaps }),
         };
       }
 

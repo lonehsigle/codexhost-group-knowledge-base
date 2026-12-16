@@ -31,10 +31,10 @@ await writeFile(
     "本指南说明 CodexHost 远程服务在遇到 HTTP 401 时的自动刷新策略。",
     "",
     "## 1. 触发时机",
-    "当请求返回 401 Unauthorized 或距离 access_token 过期不足 120 秒时触发静默刷新。",
+    "当请求返回 HTTP 401 或距离访问令牌过期不足 120 秒时触发静默刷新。",
     "",
     "## 2. 并发锁与降级",
-    "同一连接仅允许一个并发 refresh_token 请求，避免重复失效；若 refresh_token 失效则提示重新浏览器授权。",
+    "同一连接仅允许一个并发续期请求，避免重复失效；若刷新凭据失效则提示重新授权。",
   ].join("\n"),
 );
 
@@ -83,10 +83,14 @@ const disposeBackend = await activateBackend({
   },
 });
 
-// Seed initial sample docs via real RPC
+// Seed initial sample docs & v1.1.0 features (Agent Context, [[wikilinks]], revisions, knowledge gaps) via real RPC
 const ov0 = await handlers.get("overview.get")();
 const defaultKbId = ov0.kbs[0].id;
-await handlers.get("doc.create")({
+await handlers.get("kb.update")({
+  kbId: defaultKbId,
+  agentContext: "本库为研发团队默认外脑，回答接口、鉴权与错误码问题时优先引用具体页码或章节，并以最新版本号为准。",
+});
+const createdPdf = await handlers.get("doc.create")({
   kbId: defaultKbId,
   sourceType: "file_ref",
   filePath: samplePdfPath,
@@ -101,12 +105,24 @@ await handlers.get("doc.create")({
   tags: ["pdf", "支付", "接口规范"],
   notes: "以 v2.3 为准，重点看 P7-P14 验签规则。",
 });
-await handlers.get("doc.create")({
+const createdMd = await handlers.get("doc.create")({
   kbId: defaultKbId,
   sourceType: "file_ref",
   filePath: sampleMdPath,
-  problems: ["OAuth 令牌过期如何自动续期？", "并发刷新 Token 会冲突吗？"],
-  tags: ["oauth", "鉴权", "markdown"],
+  problems: ["OAuth 令牌过期如何自动续期？", "并发刷新令牌会冲突吗？"],
+  tags: ["oauth", "鉴权", "markdown", "接口规范"],
+  notes: `接口鉴权与支付回调验签说明互补，详见 [[${createdPdf.document.shortId}]]。`,
+});
+// Create a second revision on PDF card linking back to the OAuth guide
+await handlers.get("doc.update")({
+  docId: createdPdf.document.id,
+  notes: `以 v2.3 为准，重点看 P7-P14 验签规则；令牌续期参见 [[${createdMd.document.shortId}]]。`,
+});
+// Seed an example open knowledge gap via hitTest
+await handlers.get("search.hitTest")({
+  query: "灰度发布回滚操作步骤",
+  roomId: room1Id,
+  recordGaps: true,
 });
 
 const MIME = {
