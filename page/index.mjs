@@ -1,5 +1,6 @@
 import {
   buildMcpSnippets,
+  callCodexHostGroupRpc,
   cleanJson,
   copyToClipboard,
   escapeHtml,
@@ -7,8 +8,102 @@ import {
   formatRelativeTime,
   outlineToEditorText,
   parseOutlineEditorText,
+  readGroupSharedMemory,
+  writeGroupSharedMemory,
 } from "../shared/format.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
+
+const MEMORY_KIND_ZH = {
+  rule: "规则",
+  correction: "纠错",
+  decision: "决策",
+  error: "错误",
+  pattern: "经验",
+  state: "状态",
+};
+
+function isArchiveFilename(name) {
+  return /\.(?:zip|tar\.gz|tgz|tar)$/iu.test(String(name || ""));
+}
+
+function folderKindLabel(kind) {
+  if (kind === "archive") return "压缩包";
+  if (kind === "uploaded_bundle") return "上传文件夹";
+  return "本机目录";
+}
+
+function readAllDirectoryEntries(dirReader) {
+  return new Promise((resolve) => {
+    const out = [];
+    const readBatch = () => {
+      dirReader.readEntries(
+        (entries) => {
+          if (!entries || entries.length === 0) {
+            resolve(out);
+          } else {
+            out.push(...entries);
+            readBatch();
+          }
+        },
+        () => resolve(out),
+      );
+    };
+    readBatch();
+  });
+}
+
+function readFileEntry(entry) {
+  return new Promise((resolve) => {
+    entry.file(
+      (file) => resolve(file),
+      () => resolve(null),
+    );
+  });
+}
+
+async function traverseEntry(entry, prefix, acc) {
+  if (!entry || acc.length >= 600) return;
+  if (entry.isFile) {
+    const file = await readFileEntry(entry);
+    if (file) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      acc.push({ file, relPath });
+    }
+  } else if (entry.isDirectory) {
+    if (entry.name.startsWith(".") || entry.name === "__MACOSX") return;
+    const reader = entry.createReader();
+    const children = await readAllDirectoryEntries(reader);
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    for (const child of children) {
+      await traverseEntry(child, nextPrefix, acc);
+      if (acc.length >= 600) break;
+    }
+  }
+}
+
+async function collectDroppedItems(dataTransfer) {
+  const items = [...(dataTransfer?.items || [])];
+  const entries = items
+    .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+    .filter(Boolean);
+  if (entries.length > 0 && entries.some((e) => e.isDirectory)) {
+    const acc = [];
+    const rootDir = entries.find((e) => e.isDirectory);
+    for (const entry of entries) {
+      await traverseEntry(entry, "", acc);
+    }
+    return { kind: "folder", folderName: rootDir?.name || "Folder", files: acc };
+  }
+  const files = [...(dataTransfer?.files || [])];
+  if (files.length === 1 && isArchiveFilename(files[0].name)) {
+    return { kind: "archive", file: files[0] };
+  }
+  return {
+    kind: "folder",
+    folderName: files[0]?.webkitRelativePath?.split("/")?.[0] || "Uploaded Files",
+    files: files.map((file) => ({ file, relPath: file.webkitRelativePath || file.name })),
+  };
+}
 
 function readFileAsBase64(file) {
   return new Promise((resolve, reject) => {
@@ -47,6 +142,7 @@ function downloadJsonFile(filename, data) {
 }
 
 function extBadgeClass(ext, sourceType) {
+  if (sourceType === "dir_ref") return "ekb-ext-badge ekb-ext-moc";
   const e = String(ext || "").toLowerCase();
   if (e === ".pdf") return "ekb-ext-badge ekb-ext-pdf";
   if (e === ".md" || e === ".markdown" || sourceType === "note") return "ekb-ext-badge ekb-ext-md";
@@ -105,7 +201,23 @@ export async function mount(root, api) {
 
     // Import & Session Assist Drawer
     importOpen: false,
-    importMode: "quick", // quick | assist
+    importMode: "quick", // quick | folder | assist
+    folderDraft: {
+      kbId: "",
+      sourceMode: "local_dir", // local_dir | archive | uploaded_bundle
+      dirPath: "",
+      name: "",
+      includeCode: false,
+      autoMoc: true,
+      tagsText: "",
+      archiveFileName: "",
+      archiveBase64: "",
+      bundleFolderName: "",
+      bundleRawFiles: [], // [{ file, relPath }]
+      preview: null,
+      busy: false,
+      lastResult: null,
+    },
     quickDraft: {
       kbId: "",
       sourceType: "file_ref",
@@ -137,6 +249,7 @@ export async function mount(root, api) {
     hitMode: "auto",
     hitTopK: 6,
     hitUseRerank: true,
+    hitIncludeGroupMemory: true,
     hitQuery: "",
     hitIntent: "",
     hitTagsText: "",
@@ -145,6 +258,27 @@ export async function mount(root, api) {
     hitRecordGaps: true,
     hitResult: null,
     hitShowMcpPreview: false,
+
+    // Group Shared Memory Nav Card Sync
+    navSyncRoomId: "",
+    navSyncLoading: false,
+    navSyncLiveAvailable: false,
+    navSyncVersion: 0,
+    navSyncPreview: null,
+
+    // Promote from Group Memory Drawer
+    memoryDrawerOpen: false,
+    memoryLoading: false,
+    memoryLibraries: [],
+    memoryEntries: [],
+    memoryScopeFilter: "",
+    memoryKindFilter: "",
+    memoryOnlyCandidates: true,
+    memorySearch: "",
+    memorySelectedKeys: [],
+    memoryPromoteKbId: "",
+    memoryPromoteTitle: "",
+    memoryPromoteTags: "",
 
     // Model Form
     modelDraft: {
@@ -281,7 +415,9 @@ export async function mount(root, api) {
   function openImportDrawer(mode = "quick") {
     state.importOpen = true;
     state.importMode = mode;
-    state.quickDraft.kbId = state.selectedKbId || state.overview?.kbs?.[0]?.id || "";
+    const defaultKb = state.selectedKbId || state.overview?.kbs?.[0]?.id || "";
+    state.quickDraft.kbId = defaultKb;
+    state.folderDraft.kbId = state.folderDraft.kbId || defaultKb;
     render();
     if (mode === "assist") {
       void invoke("assist.info", { forceRefresh: true })
@@ -294,6 +430,311 @@ export async function mount(root, api) {
           render();
         })
         .catch(() => {});
+    }
+  }
+
+  async function loadMemoryEntries() {
+    state.memoryLoading = true;
+    render();
+    try {
+      const res = await invoke("memory.list", {
+        scope: state.memoryScopeFilter || "",
+        kind: state.memoryKindFilter || "",
+        query: state.memorySearch || "",
+        onlyCandidates: state.memoryOnlyCandidates,
+        limit: 120,
+      });
+      if (disposed) return;
+      state.memoryLibraries = res.libraries || [];
+      state.memoryEntries = res.entries || [];
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.memoryLoading = false;
+      render();
+    }
+  }
+
+  function openMemoryDrawer() {
+    state.memoryDrawerOpen = true;
+    state.memoryPromoteKbId = state.selectedKbId || state.overview?.kbs?.[0]?.id || "";
+    state.memorySelectedKeys = [];
+    state.memoryPromoteTitle = "";
+    state.memoryPromoteTags = "";
+    void loadMemoryEntries();
+  }
+
+  async function loadNavCardPreview(roomId, { remove = false } = {}) {
+    if (!roomId) return;
+    state.navSyncRoomId = roomId;
+    state.navSyncLoading = true;
+    render();
+    try {
+      const mem = await readGroupSharedMemory(roomId);
+      const preview = await invoke("room.previewNavCard", {
+        roomId,
+        currentContent: mem.content,
+        limit: mem.maxBytes,
+        locale: state.locale,
+        remove,
+      });
+      if (disposed) return;
+      state.navSyncLiveAvailable = mem.liveAvailable;
+      state.navSyncVersion = mem.version;
+      state.navSyncPreview = preview;
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.navSyncLoading = false;
+      render();
+    }
+  }
+
+  async function applyNavCardSync(roomId, { remove = false } = {}) {
+    if (!roomId) return;
+    state.navSyncLoading = true;
+    render();
+    try {
+      const mem = await readGroupSharedMemory(roomId);
+      const preview = await invoke("room.previewNavCard", {
+        roomId,
+        currentContent: mem.content,
+        limit: mem.maxBytes,
+        locale: state.locale,
+        remove,
+      });
+      state.navSyncRoomId = roomId;
+      state.navSyncLiveAvailable = mem.liveAvailable;
+      state.navSyncVersion = mem.version;
+      state.navSyncPreview = preview;
+      if (!preview.ok) {
+        setError(preview.message || "无法写入群共享记忆");
+        return;
+      }
+      if (!mem.liveAvailable) {
+        await copyToClipboard(preview.sectionPreview || preview.next || "");
+        showToast("当前宿主不支持直写群共享记忆，已复制导航卡段落");
+        return;
+      }
+      const updated = await writeGroupSharedMemory(roomId, {
+        content: preview.next,
+        expectedVersion: mem.version,
+      });
+      const freshPreview = await invoke("room.previewNavCard", {
+        roomId,
+        currentContent: updated?.content ?? preview.next,
+        limit: mem.maxBytes,
+        locale: state.locale,
+        remove: false,
+      });
+      if (disposed) return;
+      state.navSyncVersion = Number(updated?.version ?? mem.version + 1);
+      state.navSyncPreview = freshPreview;
+      showToast(
+        remove
+          ? "已从群共享记忆撤回外脑导航卡（其他段落不受影响）"
+          : preview.hasGroupMemorySection
+            ? "已同步外脑导航卡到群共享记忆（完整保留原有 group-memory 段落）"
+            : "已同步外脑导航卡到群共享记忆",
+      );
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.navSyncLoading = false;
+      render();
+    }
+  }
+
+  async function previewLocalFolderDraft() {
+    const dirPath = String(state.folderDraft.dirPath || "").trim();
+    if (!dirPath) {
+      setError("请先输入本机文件夹路径");
+      return;
+    }
+    state.folderDraft.busy = true;
+    state.folderDraft.lastResult = null;
+    render();
+    try {
+      const res = await invoke("folder.previewLocal", {
+        dirPath,
+        includeCode: state.folderDraft.includeCode,
+      });
+      if (disposed) return;
+      state.folderDraft.sourceMode = "local_dir";
+      state.folderDraft.name = state.folderDraft.name || res.folderName || "";
+      state.folderDraft.preview = {
+        kind: "local_dir",
+        suggestedName: res.folderName || "Folder",
+        fileCount: res.fileCount,
+        totalBytes: res.totalBytes,
+        extCounts: res.extCounts || {},
+        ignoredCount: res.ignoredCount || 0,
+        files: (res.files || []).map((f) => ({ ...f, _selected: true })),
+      };
+      showToast(`扫描到 ${res.fileCount} 份知识文件${res.ignoredCount ? `（自动跳过 ${res.ignoredCount} 个系统/忽略项）` : ""}`);
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.folderDraft.busy = false;
+      render();
+    }
+  }
+
+  async function previewArchiveFileDraft(file) {
+    if (!file) return;
+    state.folderDraft.busy = true;
+    state.folderDraft.lastResult = null;
+    render();
+    try {
+      const base64Data = await readFileAsBase64(file);
+      const res = await invoke("archive.preview", {
+        fileName: file.name,
+        base64Data,
+        includeCode: state.folderDraft.includeCode,
+      });
+      if (disposed) return;
+      state.folderDraft.sourceMode = "archive";
+      state.folderDraft.archiveFileName = file.name;
+      state.folderDraft.archiveBase64 = base64Data;
+      state.folderDraft.name = res.suggestedName || file.name;
+      state.folderDraft.preview = {
+        kind: "archive",
+        format: res.format,
+        suggestedName: res.suggestedName,
+        fileCount: res.fileCount,
+        totalBytes: res.totalBytes,
+        extCounts: res.extCounts || {},
+        ignoredCount: (res.ignoredCount || 0) + (res.unsupportedCount || 0),
+        files: (res.files || []).map((f) => ({ ...f, _selected: true })),
+      };
+      showToast(`压缩包解析成功：包含 ${res.fileCount} 份可导入文件`);
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.folderDraft.busy = false;
+      render();
+    }
+  }
+
+  function previewBrowserFolderBundle(rawItems, folderName) {
+    const extCounts = {};
+    let totalBytes = 0;
+    const files = [];
+    let ignoredCount = 0;
+    for (const item of rawItems || []) {
+      const f = item.file;
+      const relPath = String(item.relPath || f?.webkitRelativePath || f?.name || "").replace(/\\/gu, "/");
+      const base = relPath.split("/").pop() || "";
+      if (!base || base.startsWith(".") || relPath.includes("__MACOSX/")) {
+        ignoredCount += 1;
+        continue;
+      }
+      const dotIdx = base.lastIndexOf(".");
+      const ext = dotIdx >= 0 ? base.slice(dotIdx).toLowerCase() : "";
+      const size = Number(f?.size || 0);
+      totalBytes += size;
+      extCounts[ext || "(none)"] = (extCounts[ext || "(none)"] || 0) + 1;
+      files.push({
+        relPath,
+        fileName: base,
+        ext,
+        size,
+        isPlainText: [".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html"].includes(ext),
+        _selected: true,
+        _fileObj: f,
+      });
+    }
+    state.folderDraft.sourceMode = "uploaded_bundle";
+    state.folderDraft.bundleFolderName = folderName || "Uploaded Folder";
+    state.folderDraft.bundleRawFiles = files;
+    state.folderDraft.name = folderName || "Uploaded Folder";
+    state.folderDraft.lastResult = null;
+    state.folderDraft.preview = {
+      kind: "uploaded_bundle",
+      suggestedName: folderName || "Uploaded Folder",
+      fileCount: files.length,
+      totalBytes,
+      extCounts,
+      ignoredCount,
+      files,
+    };
+    showToast(`已读取文件夹「${state.folderDraft.name}」共 ${files.length} 个文件`);
+    render();
+  }
+
+  async function commitFolderImportDraft() {
+    const d = state.folderDraft;
+    const kbId = d.kbId || state.selectedKbId || state.overview?.kbs?.[0]?.id;
+    if (!kbId) {
+      setError("请先选择目标知识库");
+      return;
+    }
+    const selectedFiles = (d.preview?.files || []).filter((f) => f._selected);
+    if (!selectedFiles.length) {
+      setError("请至少勾选 1 份文件后再导入");
+      return;
+    }
+    const tags = String(d.tagsText || "")
+      .split(/[,，]/u)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const autoEmbed = Boolean(state.overview?.defaultEmbedding);
+
+    d.busy = true;
+    render();
+    try {
+      let res;
+      if (d.sourceMode === "local_dir") {
+        const allSelected = selectedFiles.length === (d.preview?.files?.length || 0);
+        res = await invoke("folder.importLocal", {
+          kbId,
+          dirPath: d.dirPath,
+          name: d.name,
+          includeCode: d.includeCode,
+          autoMoc: d.autoMoc,
+          tags,
+          selectedRelPaths: allSelected ? null : selectedFiles.map((f) => f.relPath),
+          autoEmbed,
+        });
+      } else if (d.sourceMode === "archive") {
+        res = await invoke("archive.import", {
+          kbId,
+          fileName: d.archiveFileName,
+          base64Data: d.archiveBase64,
+          name: d.name,
+          includeCode: d.includeCode,
+          autoMoc: d.autoMoc,
+          tags,
+          selectedRelPaths: selectedFiles.map((f) => f.relPath),
+          autoEmbed,
+        });
+      } else {
+        const payloadFiles = [];
+        for (const f of selectedFiles) {
+          if (!f._fileObj) continue;
+          const base64Data = await readFileAsBase64(f._fileObj);
+          payloadFiles.push({ relPath: f.relPath, fileName: f.fileName, base64Data });
+        }
+        res = await invoke("folder.importBundle", {
+          kbId,
+          folderName: d.name || d.bundleFolderName || "Folder",
+          files: payloadFiles,
+          includeCode: d.includeCode,
+          autoMoc: d.autoMoc,
+          tags,
+          autoEmbed,
+        });
+      }
+      if (disposed) return;
+      d.lastResult = res;
+      state.selectedKbId = kbId;
+      await refreshOverview();
+      showToast(`导入完成：${res.summary || `新增 ${res.createdCount} 条索引`}`);
+    } catch (err) {
+      setError(err);
+    } finally {
+      d.busy = false;
+      render();
     }
   }
 
@@ -356,8 +797,14 @@ export async function mount(root, api) {
           <p class="ekb-subtitle">${escapeHtml(t("app.subtitle"))}</p>
         </div>
         <div class="ekb-actions">
-          <button type="button" class="ekb-btn ekb-btn-primary" data-action="open-import-quick">+ ${escapeHtml(t("btn.import"))}</button>
+          <button type="button" class="ekb-btn ekb-btn-primary" data-action="open-import-quick">+ 新建索引</button>
+          <button type="button" class="ekb-btn" data-action="open-import-folder">📁 文件夹 / 压缩包</button>
           <button type="button" class="ekb-btn ekb-btn-indigo" data-action="open-import-assist">✦ ${escapeHtml(t("btn.assist"))}</button>
+          ${
+            ov?.memoryBridge?.available
+              ? `<button type="button" class="ekb-btn" data-action="open-memory-drawer" title="从同机 group-memory 增强记忆库一键沉淀为外脑长期索引卡">🧠 ${escapeHtml(t("btn.promoteMemory"))} <span class="ekb-tab-count">${ov.memoryBridge.promoteCandidateCount}</span></button>`
+              : ""
+          }
           <button type="button" class="ekb-btn" data-action="refresh">${escapeHtml(t("btn.refresh"))}</button>
         </div>
       </header>
@@ -585,6 +1032,42 @@ export async function mount(root, api) {
                 : ""
             }
 
+            ${(() => {
+              const kbFolders = (ov?.folderSources || []).filter((s) => s.kbId === activeKb.id);
+              if (kbFolders.length === 0) return "";
+              return `
+                <div class="ekb-folder-bar" data-folder-sources-bar>
+                  <div class="ekb-folder-bar-head">
+                    <span>📁 已挂载目录与资料包 (${kbFolders.length})</span>
+                    <button type="button" class="ekb-btn ekb-btn-sm" data-action="open-import-folder">+ 添加目录 / 压缩包</button>
+                  </div>
+                  <div class="ekb-folder-list">
+                    ${kbFolders
+                      .map(
+                        (src) => `
+                      <div class="ekb-folder-item" data-folder-source="${escapeHtml(src.id)}">
+                        <div class="ekb-folder-info">
+                          <div class="ekb-row">
+                            <span class="ekb-pill ${src.kind === "local_dir" ? "ekb-pill-teal" : src.kind === "archive" ? "ekb-pill-indigo" : "ekb-pill-amber"}">${escapeHtml(folderKindLabel(src.kind))}</span>
+                            <strong>${escapeHtml(src.name)}</strong>
+                            <span class="ekb-hint">${src.fileCount} 份文件${src.lastSyncSummary ? ` · ${escapeHtml(src.lastSyncSummary)}` : ""}</span>
+                          </div>
+                          <div class="ekb-doc-path" title="${escapeHtml(src.rootPath)}">${escapeHtml(src.rootPath)}</div>
+                        </div>
+                        <div class="ekb-row">
+                          ${src.mocDocId ? `<button type="button" class="ekb-btn ekb-btn-sm" data-open-doc="${escapeHtml(src.mocDocId)}">打开目录图谱</button>` : ""}
+                          ${src.kind === "local_dir" ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-sync-folder="${escapeHtml(src.id)}">增量同步</button>` : ""}
+                          <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-danger" data-delete-folder="${escapeHtml(src.id)}">移除</button>
+                        </div>
+                      </div>
+                    `,
+                      )
+                      .join("")}
+                  </div>
+                </div>
+              `;
+            })()}
+
             <div class="ekb-toolbar">
               <input class="ekb-input" data-doc-search placeholder="搜索当前库索引（标题、摘要、路径、关联问题、标签）... 按 / 快速聚焦" value="${escapeHtml(state.docQuery)}" />
               <select class="ekb-select" data-doc-ext>
@@ -616,7 +1099,7 @@ export async function mount(root, api) {
                   <article class="ekb-doc-card ${doc.enabled ? "" : "disabled"}">
                     <div class="ekb-doc-head">
                       <button type="button" class="ekb-doc-title-btn" data-open-doc="${escapeHtml(doc.id)}">
-                        <span class="${extBadgeClass(doc.ext, doc.sourceType)}">${escapeHtml((doc.ext || doc.sourceType).replace(/^\./u, ""))}</span>
+                        <span class="${extBadgeClass(doc.ext, doc.sourceType)}">${escapeHtml(doc.sourceType === "dir_ref" ? "MOC" : (doc.ext || doc.sourceType).replace(/^\./u, ""))}</span>
                         <span>${escapeHtml(doc.title)}</span>
                       </button>
                       <div class="ekb-row">
@@ -645,6 +1128,7 @@ export async function mount(root, api) {
                         <button type="button" class="ekb-btn ekb-btn-sm" data-open-doc="${escapeHtml(doc.id)}">编辑索引</button>
                         <button type="button" class="ekb-btn ekb-btn-sm" data-open-doc-related="${escapeHtml(doc.id)}">图谱</button>
                         <button type="button" class="ekb-btn ekb-btn-sm" data-open-doc-md="${escapeHtml(doc.id)}">.index.md</button>
+                        <button type="button" class="ekb-btn ekb-btn-sm" data-format-memory-rule="${escapeHtml(doc.id)}" title="提炼为单行红线规则，可直接发到群聊供 group-memory 捕获">提炼红线</button>
                         <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-danger" data-delete-doc="${escapeHtml(doc.id)}">删除</button>
                       </div>
                     </div>
@@ -763,6 +1247,64 @@ export async function mount(root, api) {
               </div>
             </div>
 
+            <div class="ekb-nav-sync-card" data-nav-sync-panel>
+              <div class="ekb-card-header" style="margin-bottom:8px">
+                <div>
+                  <h3 class="ekb-card-title">📌 同步外脑导航卡到群共享记忆（与 group-memory 零冲突共存）</h3>
+                  <div class="ekb-hint">使用独立标记段 <code>&lt;!-- group-kb:... --&gt;</code>，自动保留群内手写笔记与 <code>group-memory</code> 记忆段落。</div>
+                </div>
+                <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-action="preview-nav-card" data-room-id="${escapeHtml(effectiveRoomId)}" ${state.navSyncLoading ? "disabled" : ""}>
+                  ${state.navSyncLoading ? "检测中..." : "预览导航卡同步"}
+                </button>
+              </div>
+              ${
+                state.navSyncRoomId === effectiveRoomId && state.navSyncPreview
+                  ? (() => {
+                      const p = state.navSyncPreview;
+                      const pct = Math.min(100, Math.round(((p.bytes || 0) / (p.limit || 4096)) * 100));
+                      const fillClass = !p.ok && p.error === "full" ? "over" : pct > 82 ? "warn" : "";
+                      return `
+                        <div class="ekb-row" style="margin-bottom:6px">
+                          ${
+                            p.hasGroupMemorySection
+                              ? `<span class="ekb-pill ekb-pill-green">✓ 检测到 group-memory 段落 · 安全保留互不覆盖</span>`
+                              : `<span class="ekb-pill ekb-pill-muted">未检测到 group-memory 段落</span>`
+                          }
+                          <span class="ekb-pill ${state.navSyncLiveAvailable ? "ekb-pill-teal" : "ekb-pill-amber"}">
+                            ${state.navSyncLiveAvailable ? `实时连接群共享记忆 (v${state.navSyncVersion})` : "离线预览模式（可一键复制粘贴）"}
+                          </span>
+                          ${p.hasExistingKbSection ? `<span class="ekb-pill ekb-pill-indigo">已存在外脑导航卡</span>` : ""}
+                        </div>
+                        ${
+                          !p.ok
+                            ? `<div class="ekb-banner ekb-banner-error" style="margin-bottom:8px">${escapeHtml(p.message || p.error)}</div>`
+                            : `
+                          <div class="ekb-hint">
+                            外脑导航卡占用 <strong>${p.sectionBytes} B</strong> · 写入后群共享记忆总计 <strong>${p.bytes} / ${p.limit} B</strong>（${pct}%）
+                          </div>
+                          <div class="ekb-budget-bar"><div class="ekb-budget-fill ${fillClass}" style="width:${pct}%"></div></div>
+                          <pre class="ekb-code" style="max-height:210px">${escapeHtml(p.sectionPreview || p.sectionBody || "")}</pre>
+                          <div class="ekb-row" style="margin-top:9px;justify-content:flex-end">
+                            <button type="button" class="ekb-btn ekb-btn-sm" data-copy-text="${escapeHtml(p.sectionPreview || p.sectionBody || "")}">复制导航卡段落</button>
+                            ${
+                              state.navSyncLiveAvailable && p.hasExistingKbSection
+                                ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-danger" data-action="remove-nav-card" data-room-id="${escapeHtml(effectiveRoomId)}" ${state.navSyncLoading ? "disabled" : ""}>撤回外脑段落</button>`
+                                : ""
+                            }
+                            ${
+                              state.navSyncLiveAvailable
+                                ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-action="apply-nav-card" data-room-id="${escapeHtml(effectiveRoomId)}" ${state.navSyncLoading ? "disabled" : ""}>一键写入群共享记忆</button>`
+                                : ""
+                            }
+                          </div>
+                        `
+                        }
+                      `;
+                    })()
+                  : `<div class="ekb-hint">点击「预览导航卡同步」即可检查当前群共享记忆字节预算，并将本群已挂载外脑索引目录安全写入。</div>`
+              }
+            </div>
+
             <div class="ekb-card" style="background:var(--ekb-surface-2);margin-top:14px">
               <div class="ekb-card-header">
                 <h3 class="ekb-card-title">当前群专属一键接入引导（作用域硬隔离）</h3>
@@ -838,6 +1380,10 @@ export async function mount(root, api) {
               启用 Rerank
             </label>
             <label class="ekb-switch">
+              <input type="checkbox" name="includeGroupMemory" ${state.hitIncludeGroupMemory ? "checked" : ""} />
+              联查群记忆 (含纠错预警)
+            </label>
+            <label class="ekb-switch">
               <input type="checkbox" name="recordGaps" ${state.hitRecordGaps ? "checked" : ""} />
               未命中计入缺口
             </label>
@@ -869,6 +1415,7 @@ export async function mount(root, api) {
                 <span class="ekb-pill ekb-pill-teal">生效模式：${escapeHtml(res.effectiveMode)}</span>
                 ${res.usedEmbeddingModel ? `<span class="ekb-pill ekb-pill-indigo">向量：${escapeHtml(res.usedEmbeddingModel)}</span>` : ""}
                 ${res.usedRerankModel ? `<span class="ekb-pill ekb-pill-indigo">重排：${escapeHtml(res.usedRerankModel)}</span>` : ""}
+                ${res.memoryOverrides?.length ? `<span class="ekb-pill ekb-pill-amber">⚠️ ${res.memoryOverrides.length} 条群记忆校正/规则</span>` : res.memoryHits?.length ? `<span class="ekb-pill ekb-pill-indigo">群记忆关联 ${res.memoryHits.length}</span>` : ""}
                 ${res.gapRecorded ? `<span class="ekb-pill ekb-pill-amber">已记入知识缺口</span>` : ""}
               </div>
               <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-hit-mcp-preview">
@@ -889,6 +1436,42 @@ export async function mount(root, api) {
             ${
               state.hitShowMcpPreview
                 ? `<pre class="ekb-code" style="margin-bottom:12px">${escapeHtml(res.mcpPreviewText || "")}</pre>`
+                : ""
+            }
+            ${
+              res.memoryHits?.length > 0
+                ? `
+              <div class="ekb-memory-hits-box ${res.memoryOverrides?.length ? "" : "neutral"}" data-memory-hits-box>
+                <div class="ekb-row" style="justify-content:space-between">
+                  <strong>
+                    ${
+                      res.memoryOverrides?.length
+                        ? `⚠️ 群记忆最新校正与规则覆盖预警（优先于较旧外脑文档）`
+                        : `🧠 增强记忆库（group-memory）联合召回 (${res.memoryHits.length})`
+                    }
+                  </strong>
+                  <span class="ekb-hint">只读联查同机 group-memory · 自动按群隔离</span>
+                </div>
+                ${res.memoryHits
+                  .map(
+                    (mh, idx) => `
+                  <div class="ekb-memory-hit-row">
+                    <div class="ekb-row" style="justify-content:space-between">
+                      <div class="ekb-row">
+                        <span class="ekb-pill ${mh.isOverrideAlert ? "ekb-pill-amber" : "ekb-pill-indigo"}">${escapeHtml(MEMORY_KIND_ZH[mh.kind] || mh.kind)}</span>
+                        ${mh.isOverrideAlert ? `<span class="ekb-pill ekb-pill-red">优先覆盖旧文档</span>` : ""}
+                        ${mh.isOverflow ? `<span class="ekb-pill ekb-pill-teal">4KB 溢出回捞</span>` : ""}
+                        <span class="ekb-hint">${escapeHtml(mh.scopeTitle)} · 相关度 ${(mh.score * 100).toFixed(0)}%${mh.helpful ? ` · 👍${mh.helpful}` : ""}</span>
+                      </div>
+                      <button type="button" class="ekb-btn ekb-btn-sm" data-promote-hit-mem="${idx}">升格为外脑卡</button>
+                    </div>
+                    <div style="font-size:13px">${escapeHtml(mh.text)}</div>
+                  </div>
+                `,
+                  )
+                  .join("")}
+              </div>
+            `
                 : ""
             }
             ${
@@ -953,20 +1536,36 @@ export async function mount(root, api) {
             ${openGaps
               .map(
                 (gap) => `
-              <div class="ekb-gap-card">
-                <div>
-                  <div class="ekb-gap-query">${escapeHtml(gap.query)}</div>
-                  <div class="ekb-hint">
-                    未命中 <strong>×${gap.missCount}</strong>
-                    · 最高分 ${(gap.bestScore * 100).toFixed(0)}%
-                    · 最近 ${escapeHtml(formatRelativeTime(gap.lastSeenAt, state.locale))}
+              <div class="ekb-gap-card ekb-gap-card-col">
+                <div class="ekb-gap-top">
+                  <div>
+                    <div class="ekb-gap-query">${escapeHtml(gap.query)}</div>
+                    <div class="ekb-hint">
+                      未命中 <strong>×${gap.missCount}</strong>
+                      · 最高分 ${(gap.bestScore * 100).toFixed(0)}%
+                      · 最近 ${escapeHtml(formatRelativeTime(gap.lastSeenAt, state.locale))}
+                    </div>
+                  </div>
+                  <div class="ekb-row">
+                    ${
+                      gap.memoryClues?.length
+                        ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-gap-promote-memory="${escapeHtml(gap.id)}">✦ 用群记忆补齐 (${gap.memoryClues.length})</button>`
+                        : ""
+                    }
+                    <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-gap-fill="${escapeHtml(gap.id)}">+ ${escapeHtml(t("gaps.fill"))}</button>
+                    <button type="button" class="ekb-btn ekb-btn-sm" data-gap-assist="${escapeHtml(gap.id)}">✦ ${escapeHtml(t("gaps.assist"))}</button>
+                    <button type="button" class="ekb-btn ekb-btn-sm" data-gap-dismiss="${escapeHtml(gap.id)}">${escapeHtml(t("gaps.dismiss"))}</button>
                   </div>
                 </div>
-                <div class="ekb-row">
-                  <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-gap-fill="${escapeHtml(gap.id)}">+ ${escapeHtml(t("gaps.fill"))}</button>
-                  <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-gap-assist="${escapeHtml(gap.id)}">✦ ${escapeHtml(t("gaps.assist"))}</button>
-                  <button type="button" class="ekb-btn ekb-btn-sm" data-gap-dismiss="${escapeHtml(gap.id)}">${escapeHtml(t("gaps.dismiss"))}</button>
-                </div>
+                ${
+                  gap.memoryClues?.length
+                    ? `
+                  <div class="ekb-gap-clue">
+                    <span>💡 在群记忆（<strong>${escapeHtml(gap.memoryClues[0].scopeTitle)}</strong>）发现 ${gap.memoryClues.length} 条线索：${escapeHtml(gap.memoryClues[0].text.slice(0, 96))}${gap.memoryClues[0].text.length > 96 ? "…" : ""}</span>
+                  </div>
+                `
+                    : ""
+                }
               </div>
             `,
               )
@@ -1394,6 +1993,7 @@ export async function mount(root, api) {
             }
           </div>
           <div class="ekb-drawer-foot">
+            <button type="button" class="ekb-btn ekb-btn-sm" style="margin-right:auto" data-format-memory-rule="${escapeHtml(doc.id)}">提炼为群记忆红线</button>
             <button type="button" class="ekb-btn" data-close-drawer="detail">关闭</button>
             ${
               state.detailSubtab === "edit"
@@ -1427,6 +2027,7 @@ export async function mount(root, api) {
           <div class="ekb-drawer-body">
             <div class="ekb-subtabs">
               <button type="button" class="ekb-subtab ${state.importMode === "quick" ? "active" : ""}" data-import-mode="quick">快速新建索引（零解析）</button>
+              <button type="button" class="ekb-subtab ${state.importMode === "folder" ? "active" : ""}" data-import-mode="folder">📁 文件夹 / 压缩包（开箱即用）</button>
               <button type="button" class="ekb-subtab ${state.importMode === "assist" ? "active" : ""}" data-import-mode="assist">✦ CodexHost 会话协助导入</button>
             </div>
 
@@ -1517,7 +2118,146 @@ export async function mount(root, api) {
                 </div>
               </form>
             `
-                : `
+                : state.importMode === "folder"
+                  ? (() => {
+                      const fd = state.folderDraft;
+                      const pv = fd.preview;
+                      const selectedCount = pv ? pv.files.filter((f) => f._selected).length : 0;
+                      const extSummary = pv
+                        ? Object.entries(pv.extCounts || {})
+                            .sort((a, b) => b[1] - a[1])
+                            .slice(0, 6)
+                            .map(([e, n]) => `${e} ×${n}`)
+                            .join(" · ")
+                        : "";
+                      return `
+                <div class="ekb-banner ekb-banner-info">
+                  <div>
+                    <strong>开箱即用批量入库：</strong>支持直接挂载本机文件夹（零复制 + 一键增量同步）、选择整个文件夹，或拖入 <code>.zip</code> / <code>.tar.gz</code> / <code>.tgz</code> / <code>.tar</code> 压缩包；自动提取 Markdown 大纲、保留 PDF 零解析索引，并生成带 <code>[[互链]]</code> 的目录总览图谱卡 (MOC)。
+                  </div>
+                </div>
+
+                <div class="ekb-row">
+                  <div class="ekb-field ekb-grow">
+                    <label class="ekb-label">目标知识库</label>
+                    <select class="ekb-select" data-folder-kb>
+                      ${kbs
+                        .map(
+                          (k) =>
+                            `<option value="${escapeHtml(k.id)}" ${k.id === (fd.kbId || state.selectedKbId) ? "selected" : ""}>${escapeHtml(k.name)}</option>`,
+                        )
+                        .join("")}
+                    </select>
+                  </div>
+                  <div class="ekb-field ekb-grow">
+                    <label class="ekb-label">来源名称（留空自动取目录/压缩包名）</label>
+                    <input class="ekb-input" data-folder-name value="${escapeHtml(fd.name)}" placeholder="例如：支付架构文档库" />
+                  </div>
+                </div>
+
+                <div class="ekb-field">
+                  <label class="ekb-label">方式 A：拖入或选择压缩包 / 整个文件夹（自动解包落盘托管并建索引）</label>
+                  <div class="ekb-dropzone" data-dropzone="folder">
+                    <div style="margin-bottom:8px"><strong>拖拽 .zip / .tar.gz 压缩包或整个文件夹到此处</strong></div>
+                    <div class="ekb-row" style="justify-content:center">
+                      <label class="ekb-btn ekb-btn-sm ekb-btn-primary" style="margin:0">
+                        选择压缩包 (.zip / .tar.gz)
+                        <input type="file" accept=".zip,.tar,.gz,.tgz,application/zip,application/gzip" style="display:none" data-archive-input />
+                      </label>
+                      <label class="ekb-btn ekb-btn-sm" style="margin:0">
+                        选择整个文件夹
+                        <input type="file" webkitdirectory directory multiple style="display:none" data-folder-input />
+                      </label>
+                    </div>
+                    <div class="ekb-hint" style="margin-top:6px">零第三方依赖纯原生安全解压，自动防路径穿越并跳过 .DS_Store / __MACOSX / .git</div>
+                  </div>
+                </div>
+
+                <div class="ekb-field">
+                  <label class="ekb-label">方式 B：挂载本机文件夹绝对路径（不复制原文件 · 支持一键增量同步）</label>
+                  <div class="ekb-row">
+                    <input class="ekb-input ekb-grow" data-folder-local-path value="${escapeHtml(fd.dirPath)}" placeholder="例如：~/Documents/architecture-docs 或 /Users/.../wiki" />
+                    <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-action="preview-local-folder" ${fd.busy ? "disabled" : ""}>${fd.busy ? "扫描中..." : "扫描预览"}</button>
+                  </div>
+                </div>
+
+                <div class="ekb-row" style="margin-bottom:10px">
+                  <label class="ekb-switch">
+                    <input type="checkbox" data-folder-include-code ${fd.includeCode ? "checked" : ""} />
+                    包含代码文件 (.ts/.js/.py/.go 等)
+                  </label>
+                  <label class="ekb-switch">
+                    <input type="checkbox" data-folder-auto-moc ${fd.autoMoc ? "checked" : ""} />
+                    自动生成目录总览图谱卡 (MOC)
+                  </label>
+                </div>
+
+                <div class="ekb-field">
+                  <label class="ekb-label">公共标签（逗号分隔，还会自动按子目录名打标）</label>
+                  <input class="ekb-input" data-folder-tags value="${escapeHtml(fd.tagsText)}" placeholder="例如：架构, 内部手册" />
+                </div>
+
+                ${
+                  pv
+                    ? `
+                  <div class="ekb-inline-panel" data-folder-preview-box>
+                    <div class="ekb-row" style="justify-content:space-between;margin-bottom:8px">
+                      <div>
+                        <span class="ekb-pill ekb-pill-teal">${escapeHtml(folderKindLabel(pv.kind))}</span>
+                        <strong style="margin-left:6px">${escapeHtml(pv.suggestedName)}</strong>
+                        <span class="ekb-hint" style="margin-left:6px">已选 ${selectedCount} / ${pv.fileCount} 份 · ${formatBytes(pv.totalBytes)}${pv.ignoredCount ? ` · 已跳过 ${pv.ignoredCount} 个系统/忽略项` : ""}</span>
+                      </div>
+                      <div class="ekb-row">
+                        <button type="button" class="ekb-btn ekb-btn-sm" data-action="folder-select-all">全选</button>
+                        <button type="button" class="ekb-btn ekb-btn-sm" data-action="folder-select-none">全不选</button>
+                      </div>
+                    </div>
+                    ${extSummary ? `<div class="ekb-hint" style="margin-bottom:6px">文件分布：${escapeHtml(extSummary)}</div>` : ""}
+                    <div class="ekb-preview-list">
+                      ${pv.files
+                        .map(
+                          (f, idx) => `
+                        <label class="ekb-preview-row">
+                          <input type="checkbox" data-folder-file-idx="${idx}" ${f._selected ? "checked" : ""} />
+                          <span class="${extBadgeClass(f.ext, "file_ref")}">${escapeHtml((f.ext || "file").replace(/^\./u, ""))}</span>
+                          <span class="ekb-preview-path" title="${escapeHtml(f.relPath)}">${escapeHtml(f.relPath)}</span>
+                          <span class="ekb-hint">${formatBytes(f.size)} · ${f.isPlainText ? "提大纲" : "零解析"}</span>
+                        </label>
+                      `,
+                        )
+                        .join("")}
+                    </div>
+                  </div>
+                `
+                    : ""
+                }
+
+                ${
+                  fd.lastResult
+                    ? `
+                  <div class="ekb-banner ekb-banner-info" data-folder-import-result>
+                    <div>
+                      <strong>✓ 批量入库完成：</strong>${escapeHtml(fd.lastResult.summary || `新增 ${fd.lastResult.createdCount} 条索引`)}
+                    </div>
+                    <div class="ekb-row">
+                      ${
+                        fd.lastResult.mocDocId
+                          ? `<button type="button" class="ekb-btn ekb-btn-sm" data-open-moc-from-import="${escapeHtml(fd.lastResult.mocDocId)}">查看目录图谱卡 (MOC)</button>`
+                          : ""
+                      }
+                      ${
+                        fd.lastResult.pdfPaths?.length
+                          ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-action="hand-pdfs-to-assist">✦ 交给会话补全 ${fd.lastResult.pdfPaths.length} 份 PDF 摘要</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+                `
+                    : ""
+                }
+              `;
+                    })()
+                  : `
               <div class="ekb-banner ${assist.available ? "ekb-banner-info" : "ekb-banner-error"}">
                 <div>
                   ${
@@ -1686,10 +2426,127 @@ export async function mount(root, api) {
             ${
               state.importMode === "quick"
                 ? `<button type="submit" form="ekb-quick-create-form" class="ekb-btn ekb-btn-primary">以索引形式新建保存</button>`
-                : state.assistDraftEntries.length > 0
-                  ? `<button type="button" class="ekb-btn ekb-btn-primary" data-action="commit-assist-draft">确认批量新建索引 (${state.assistDraftEntries.filter((e) => e._selected).length})</button>`
-                  : ""
+                : state.importMode === "folder"
+                  ? state.folderDraft.preview?.files?.length
+                    ? `<button type="button" class="ekb-btn ekb-btn-primary" data-action="commit-folder-import" ${state.folderDraft.busy ? "disabled" : ""}>${state.folderDraft.busy ? "正在批量建索引..." : `一键导入并建索引 (${state.folderDraft.preview.files.filter((f) => f._selected).length} 份)`}</button>`
+                    : ""
+                  : state.assistDraftEntries.length > 0
+                    ? `<button type="button" class="ekb-btn ekb-btn-primary" data-action="commit-assist-draft">确认批量新建索引 (${state.assistDraftEntries.filter((e) => e._selected).length})</button>`
+                    : ""
             }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMemoryDrawer() {
+    if (!state.memoryDrawerOpen) return "";
+    const kbs = state.overview?.kbs || [];
+    const selectedSet = new Set(state.memorySelectedKeys);
+
+    return `
+      <div class="ekb-drawer-backdrop" data-close-drawer="memory">
+        <div class="ekb-drawer" data-stop-prop>
+          <div class="ekb-drawer-head">
+            <div>
+              <strong>🧠 从增强记忆库（group-memory）沉淀到外脑</strong>
+              <div class="ekb-hint">纯只读扫描同机 <code>group-memory</code>，将高赞、4KB 溢出或即将衰减的温记忆一键升格为永久外脑索引卡</div>
+            </div>
+            <button type="button" class="ekb-btn ekb-btn-sm" data-close-drawer="memory">关闭</button>
+          </div>
+          <div class="ekb-drawer-body">
+            <div class="ekb-row" style="margin-bottom:10px">
+              <select class="ekb-select" style="width:auto;min-width:170px" data-mem-scope>
+                <option value="" ${!state.memoryScopeFilter ? "selected" : ""}>全部记忆库 (${state.memoryLibraries.length})</option>
+                ${state.memoryLibraries
+                  .map(
+                    (lib) =>
+                      `<option value="${escapeHtml(lib.scope)}" ${state.memoryScopeFilter === lib.scope ? "selected" : ""}>${escapeHtml(lib.title)} (${lib.activeCount})</option>`,
+                  )
+                  .join("")}
+              </select>
+              <select class="ekb-select" style="width:auto" data-mem-kind>
+                <option value="" ${!state.memoryKindFilter ? "selected" : ""}>全部类型</option>
+                ${Object.entries(MEMORY_KIND_ZH)
+                  .map(
+                    ([k, label]) =>
+                      `<option value="${k}" ${state.memoryKindFilter === k ? "selected" : ""}>${label}</option>`,
+                  )
+                  .join("")}
+              </select>
+              <input class="ekb-input ekb-grow" data-mem-search value="${escapeHtml(state.memorySearch)}" placeholder="按关键词筛选记忆..." />
+            </div>
+            <div class="ekb-row" style="justify-content:space-between;margin-bottom:10px">
+              <label class="ekb-switch">
+                <input type="checkbox" data-mem-only-candidates ${state.memoryOnlyCandidates ? "checked" : ""} />
+                仅显示推荐沉淀候选（高赞 / 置顶 / 溢出 / 衰减 / 决策）
+              </label>
+              <button type="button" class="ekb-btn ekb-btn-sm" data-action="reload-memory-list">筛选</button>
+            </div>
+
+            ${
+              state.memoryLoading
+                ? `<div class="ekb-empty" style="padding:24px">正在只读扫描 group-memory 数据库...</div>`
+                : state.memoryEntries.length === 0
+                  ? `<div class="ekb-empty" style="padding:24px">当前筛选条件下没有可沉淀的记忆条目</div>`
+                  : `
+                <div class="ekb-doc-list" style="margin-bottom:14px">
+                  ${state.memoryEntries
+                    .map((item, idx) => {
+                      const key = `${item.scope}::${item.id || idx}`;
+                      const checked = selectedSet.has(key);
+                      return `
+                        <label class="ekb-mem-item ${checked ? "selected" : ""}">
+                          <input type="checkbox" data-mem-select="${escapeHtml(key)}" ${checked ? "checked" : ""} />
+                          <div style="flex:1;min-width:0">
+                            <div class="ekb-row" style="margin-bottom:4px">
+                              <span class="ekb-pill ${item.kind === "correction" || item.kind === "rule" ? "ekb-pill-amber" : "ekb-pill-indigo"}">${escapeHtml(MEMORY_KIND_ZH[item.kind] || item.kind)}</span>
+                              <span class="ekb-pill ekb-pill-muted">${escapeHtml(item.scopeTitle)}</span>
+                              ${item.pinned ? `<span class="ekb-pill ekb-pill-green">置顶</span>` : ""}
+                              ${item.isOverflow ? `<span class="ekb-pill ekb-pill-teal">4KB 溢出</span>` : ""}
+                              ${item.isDecaying ? `<span class="ekb-pill ekb-pill-red">衰减预警</span>` : ""}
+                              ${item.helpful ? `<span class="ekb-hint">👍 ${item.helpful}</span>` : ""}
+                            </div>
+                            <div style="font-size:13px">${escapeHtml(item.text)}</div>
+                          </div>
+                        </label>
+                      `;
+                    })
+                    .join("")}
+                </div>
+              `
+            }
+
+            <div class="ekb-inline-panel">
+              <div class="ekb-row">
+                <div class="ekb-field ekb-grow">
+                  <label class="ekb-label">沉淀至目标知识库</label>
+                  <select class="ekb-select" data-mem-target-kb>
+                    ${kbs
+                      .map(
+                        (k) =>
+                          `<option value="${escapeHtml(k.id)}" ${k.id === (state.memoryPromoteKbId || state.selectedKbId) ? "selected" : ""}>${escapeHtml(k.name)}</option>`,
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                <div class="ekb-field ekb-grow">
+                  <label class="ekb-label">自定义外脑卡片标题（可选）</label>
+                  <input class="ekb-input" data-mem-promote-title value="${escapeHtml(state.memoryPromoteTitle)}" placeholder="留空自动生成专题标题" />
+                </div>
+              </div>
+              <div class="ekb-field" style="margin-bottom:0">
+                <label class="ekb-label">额外标签（逗号分隔，可选）</label>
+                <input class="ekb-input" data-mem-promote-tags value="${escapeHtml(state.memoryPromoteTags)}" placeholder="例如：线上规范, 排障沉淀" />
+              </div>
+            </div>
+          </div>
+          <div class="ekb-drawer-foot">
+            <button type="button" class="ekb-btn" data-close-drawer="memory">关闭</button>
+            <button type="button" class="ekb-btn ekb-btn-primary" data-action="commit-memory-promote" ${state.memorySelectedKeys.length === 0 ? "disabled" : ""}>
+              一键升格为外脑索引卡 (${state.memorySelectedKeys.length} 条)
+            </button>
           </div>
         </div>
       </div>
@@ -1724,6 +2581,7 @@ export async function mount(root, api) {
         </div>
         ${renderDetailDrawer()}
         ${renderImportDrawer()}
+        ${renderMemoryDrawer()}
         <div class="ekb-toast" data-ekb-toast ${state.toast ? "" : "hidden"}>${escapeHtml(state.toast || "")}</div>
       </div>
     `;
@@ -1791,8 +2649,71 @@ export async function mount(root, api) {
           render();
         } else if (act === "open-import-quick") {
           openImportDrawer("quick");
+        } else if (act === "open-import-folder") {
+          openImportDrawer("folder");
         } else if (act === "open-import-assist") {
           openImportDrawer("assist");
+        } else if (act === "open-memory-drawer") {
+          openMemoryDrawer();
+        } else if (act === "preview-local-folder") {
+          await previewLocalFolderDraft();
+        } else if (act === "folder-select-all" || act === "folder-select-none") {
+          if (state.folderDraft.preview?.files) {
+            const val = act === "folder-select-all";
+            for (const f of state.folderDraft.preview.files) f._selected = val;
+            render();
+          }
+        } else if (act === "commit-folder-import") {
+          await commitFolderImportDraft();
+        } else if (act === "hand-pdfs-to-assist") {
+          const pdfs = state.folderDraft.lastResult?.pdfPaths || [];
+          for (const fp of pdfs) {
+            if (!state.assistFiles.some((x) => x.filePath === fp)) {
+              state.assistFiles.push({
+                sourceType: "file_ref",
+                filePath: fp,
+                ext: ".pdf",
+                titleHint: fp.split(/[\\/]/u).pop() || fp,
+              });
+            }
+          }
+          state.assistPrompt =
+            state.assistPrompt ||
+            "请阅读上述批量导入的 PDF 文件，为每份 PDF 生成准确的中文摘要、章节页码大纲（如 P1-P10）与 3~5 个群聊高频提问。";
+          openImportDrawer("assist");
+        } else if (act === "preview-nav-card") {
+          await loadNavCardPreview(el.getAttribute("data-room-id"));
+        } else if (act === "apply-nav-card") {
+          await applyNavCardSync(el.getAttribute("data-room-id"), { remove: false });
+        } else if (act === "remove-nav-card") {
+          await applyNavCardSync(el.getAttribute("data-room-id"), { remove: true });
+        } else if (act === "reload-memory-list") {
+          await loadMemoryEntries();
+        } else if (act === "commit-memory-promote") {
+          const selectedSet = new Set(state.memorySelectedKeys);
+          const chosen = state.memoryEntries.filter(
+            (item, idx) => selectedSet.has(`${item.scope}::${item.id || idx}`),
+          );
+          if (!chosen.length) {
+            setError("请至少勾选 1 条群记忆");
+            return;
+          }
+          try {
+            const res = await invoke("memory.promote", {
+              kbId: state.memoryPromoteKbId || state.selectedKbId,
+              entries: chosen,
+              title: state.memoryPromoteTitle,
+              tags: state.memoryPromoteTags,
+              autoEmbed: Boolean(state.overview?.defaultEmbedding),
+            });
+            state.memoryDrawerOpen = false;
+            state.memorySelectedKeys = [];
+            state.selectedKbId = res.document?.kbId || state.selectedKbId;
+            await refreshOverview();
+            showToast(`已将 ${chosen.length} 条群记忆沉淀为外脑索引卡 [${res.document?.shortId}]`);
+          } catch (err) {
+            setError(err);
+          }
         } else if (act === "toggle-new-kb") {
           state.showNewKbForm = !state.showNewKbForm;
           render();
@@ -2110,7 +3031,108 @@ export async function mount(root, api) {
       });
     });
 
+    root.querySelectorAll("[data-open-moc-from-import]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const docId = btn.getAttribute("data-open-moc-from-import");
+        state.importOpen = false;
+        void openDetailDrawer(docId, "related");
+      });
+    });
+
+    // Folder source sync & remove
+    root.querySelectorAll("[data-sync-folder]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sourceId = btn.getAttribute("data-sync-folder");
+        btn.disabled = true;
+        btn.textContent = "同步中...";
+        try {
+          const res = await invoke("folder.sync", {
+            sourceId,
+            autoEmbed: Boolean(state.overview?.defaultEmbedding),
+          });
+          await refreshOverview();
+          showToast(`增量同步完成：${res.summary}`);
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+    root.querySelectorAll("[data-delete-folder]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (btn.dataset.confirmed !== "1") {
+          btn.dataset.confirmed = "1";
+          btn.textContent = "确认移除?";
+          return;
+        }
+        try {
+          await invoke("folder.delete", { sourceId: btn.getAttribute("data-delete-folder"), deleteDocs: false });
+          await refreshOverview();
+          showToast("已解除目录挂载（已有索引卡已保留）");
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
+    // Format doc as single-line group-memory rule
+    root.querySelectorAll("[data-format-memory-rule]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await invoke("doc.formatMemoryRule", {
+            docId: btn.getAttribute("data-format-memory-rule"),
+            kind: "rule",
+            locale: state.locale,
+          });
+          await copyToClipboard(res.line || "");
+          showToast("已复制单行群记忆红线，发到群聊即可被 group-memory 自动收录");
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
+    // Promote a memory hit directly from Hit Test results
+    root.querySelectorAll("[data-promote-hit-mem]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.getAttribute("data-promote-hit-mem"));
+        const mh = state.hitResult?.memoryHits?.[idx];
+        if (!mh) return;
+        try {
+          const res = await invoke("memory.promote", {
+            kbId: state.selectedKbId || state.overview?.kbs?.[0]?.id,
+            entries: [mh],
+            autoEmbed: Boolean(state.overview?.defaultEmbedding),
+          });
+          await refreshOverview({ reloadDocs: false });
+          showToast(`已将群记忆升格为外脑索引卡 [${res.document?.shortId}]`);
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
     // Knowledge gap radar actions
+    root.querySelectorAll("[data-gap-promote-memory]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const gapId = btn.getAttribute("data-gap-promote-memory");
+        const gap = (state.overview?.openGaps || []).find((g) => g.id === gapId);
+        if (!gap || !gap.memoryClues?.length) return;
+        try {
+          const res = await invoke("memory.promote", {
+            kbId: state.selectedKbId || state.overview?.kbs?.[0]?.id,
+            entries: gap.memoryClues,
+            title: gap.query,
+            resolveGapId: gap.id,
+            resolveGapQuery: gap.query,
+            autoEmbed: Boolean(state.overview?.defaultEmbedding),
+          });
+          await refreshOverview();
+          showToast(`已用群记忆线索补齐缺口并新建索引卡 [${res.document?.shortId}]`);
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
     root.querySelectorAll("[data-gap-fill]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const gapId = btn.getAttribute("data-gap-fill");
@@ -2182,6 +3204,7 @@ export async function mount(root, api) {
     root.querySelectorAll("[data-select-room]").forEach((el) => {
       el.addEventListener("click", () => {
         state.selectedRoomId = el.getAttribute("data-select-room");
+        state.navSyncPreview = null;
         render();
       });
     });
@@ -2279,6 +3302,7 @@ export async function mount(root, api) {
         const which = el.getAttribute("data-close-drawer");
         if (which === "detail") state.detailDoc = null;
         if (which === "import") state.importOpen = false;
+        if (which === "memory") state.memoryDrawerOpen = false;
         render();
       });
     });
@@ -2301,6 +3325,165 @@ export async function mount(root, api) {
       });
     }
 
+    // Folder / Archive import controls
+    const folderKbEl = root.querySelector("[data-folder-kb]");
+    if (folderKbEl) {
+      folderKbEl.addEventListener("change", () => {
+        state.folderDraft.kbId = folderKbEl.value;
+      });
+    }
+    const folderNameEl = root.querySelector("[data-folder-name]");
+    if (folderNameEl) {
+      folderNameEl.addEventListener("input", () => {
+        state.folderDraft.name = folderNameEl.value;
+      });
+    }
+    const folderLocalPathEl = root.querySelector("[data-folder-local-path]");
+    if (folderLocalPathEl) {
+      folderLocalPathEl.addEventListener("input", () => {
+        state.folderDraft.dirPath = folderLocalPathEl.value;
+      });
+      folderLocalPathEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void previewLocalFolderDraft();
+        }
+      });
+    }
+    const folderIncludeCodeEl = root.querySelector("[data-folder-include-code]");
+    if (folderIncludeCodeEl) {
+      folderIncludeCodeEl.addEventListener("change", () => {
+        state.folderDraft.includeCode = folderIncludeCodeEl.checked;
+        if (state.folderDraft.sourceMode === "local_dir" && state.folderDraft.dirPath.trim()) {
+          void previewLocalFolderDraft();
+        } else if (state.folderDraft.sourceMode === "archive" && state.folderDraft.archiveBase64) {
+          void invoke("archive.preview", {
+            fileName: state.folderDraft.archiveFileName,
+            base64Data: state.folderDraft.archiveBase64,
+            includeCode: state.folderDraft.includeCode,
+          })
+            .then((res) => {
+              state.folderDraft.preview = {
+                kind: "archive",
+                format: res.format,
+                suggestedName: res.suggestedName,
+                fileCount: res.fileCount,
+                totalBytes: res.totalBytes,
+                extCounts: res.extCounts || {},
+                ignoredCount: (res.ignoredCount || 0) + (res.unsupportedCount || 0),
+                files: (res.files || []).map((f) => ({ ...f, _selected: true })),
+              };
+              render();
+            })
+            .catch((err) => setError(err));
+        }
+      });
+    }
+    const folderAutoMocEl = root.querySelector("[data-folder-auto-moc]");
+    if (folderAutoMocEl) {
+      folderAutoMocEl.addEventListener("change", () => {
+        state.folderDraft.autoMoc = folderAutoMocEl.checked;
+      });
+    }
+    const folderTagsEl = root.querySelector("[data-folder-tags]");
+    if (folderTagsEl) {
+      folderTagsEl.addEventListener("input", () => {
+        state.folderDraft.tagsText = folderTagsEl.value;
+      });
+    }
+    const archiveInput = root.querySelector("[data-archive-input]");
+    if (archiveInput) {
+      archiveInput.addEventListener("change", () => {
+        const file = archiveInput.files?.[0];
+        if (file) void previewArchiveFileDraft(file);
+      });
+    }
+    const folderPickerInput = root.querySelector("[data-folder-input]");
+    if (folderPickerInput) {
+      folderPickerInput.addEventListener("change", () => {
+        const files = [...(folderPickerInput.files || [])];
+        if (!files.length) return;
+        const firstRel = files[0].webkitRelativePath || "";
+        const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "Selected Folder";
+        previewBrowserFolderBundle(
+          files.map((file) => ({ file, relPath: file.webkitRelativePath || file.name })),
+          folderName,
+        );
+      });
+    }
+    root.querySelectorAll("[data-folder-file-idx]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const idx = Number(cb.getAttribute("data-folder-file-idx"));
+        if (state.folderDraft.preview?.files?.[idx]) {
+          state.folderDraft.preview.files[idx]._selected = cb.checked;
+          render();
+        }
+      });
+    });
+
+    // Memory promote drawer controls
+    const memScopeEl = root.querySelector("[data-mem-scope]");
+    if (memScopeEl) {
+      memScopeEl.addEventListener("change", () => {
+        state.memoryScopeFilter = memScopeEl.value;
+        void loadMemoryEntries();
+      });
+    }
+    const memKindEl = root.querySelector("[data-mem-kind]");
+    if (memKindEl) {
+      memKindEl.addEventListener("change", () => {
+        state.memoryKindFilter = memKindEl.value;
+        void loadMemoryEntries();
+      });
+    }
+    const memSearchEl = root.querySelector("[data-mem-search]");
+    if (memSearchEl) {
+      memSearchEl.addEventListener("input", () => {
+        state.memorySearch = memSearchEl.value;
+      });
+      memSearchEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void loadMemoryEntries();
+        }
+      });
+    }
+    const memOnlyCandEl = root.querySelector("[data-mem-only-candidates]");
+    if (memOnlyCandEl) {
+      memOnlyCandEl.addEventListener("change", () => {
+        state.memoryOnlyCandidates = memOnlyCandEl.checked;
+        void loadMemoryEntries();
+      });
+    }
+    root.querySelectorAll("[data-mem-select]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const key = cb.getAttribute("data-mem-select");
+        const set = new Set(state.memorySelectedKeys);
+        if (cb.checked) set.add(key);
+        else set.delete(key);
+        state.memorySelectedKeys = [...set];
+        render();
+      });
+    });
+    const memTargetKbEl = root.querySelector("[data-mem-target-kb]");
+    if (memTargetKbEl) {
+      memTargetKbEl.addEventListener("change", () => {
+        state.memoryPromoteKbId = memTargetKbEl.value;
+      });
+    }
+    const memTitleEl = root.querySelector("[data-mem-promote-title]");
+    if (memTitleEl) {
+      memTitleEl.addEventListener("input", () => {
+        state.memoryPromoteTitle = memTitleEl.value;
+      });
+    }
+    const memTagsEl = root.querySelector("[data-mem-promote-tags]");
+    if (memTagsEl) {
+      memTagsEl.addEventListener("input", () => {
+        state.memoryPromoteTags = memTagsEl.value;
+      });
+    }
+
     // Dropzones & file inputs
     root.querySelectorAll("[data-file-input]").forEach((input) => {
       input.addEventListener("change", () => {
@@ -2315,10 +3498,19 @@ export async function mount(root, api) {
         zone.classList.add("dragover");
       });
       zone.addEventListener("dragleave", () => zone.classList.remove("dragover"));
-      zone.addEventListener("drop", (e) => {
+      zone.addEventListener("drop", async (e) => {
         e.preventDefault();
         zone.classList.remove("dragover");
         const mode = zone.getAttribute("data-dropzone");
+        if (mode === "folder") {
+          const collected = await collectDroppedItems(e.dataTransfer);
+          if (collected.kind === "archive" && collected.file) {
+            void previewArchiveFileDraft(collected.file);
+          } else if (collected.files?.length) {
+            previewBrowserFolderBundle(collected.files, collected.folderName);
+          }
+          return;
+        }
         const files = [...(e.dataTransfer?.files || [])];
         if (files.length) void handleFileUploadForMode(files, mode);
       });
@@ -2479,6 +3671,7 @@ export async function mount(root, api) {
             state.hitMode = String(fd.get("mode") || "auto");
             state.hitTopK = Number(fd.get("topK") || 6);
             state.hitUseRerank = fd.get("useRerank") === "on";
+            state.hitIncludeGroupMemory = fd.get("includeGroupMemory") === "on";
             state.hitRecordGaps = fd.get("recordGaps") === "on";
             state.hitQuery = String(fd.get("query") || "").trim();
             state.hitIntent = String(fd.get("intent") || "").trim();
@@ -2497,6 +3690,7 @@ export async function mount(root, api) {
               topK: state.hitTopK,
               minScore: Number(state.hitMinScore || 0.05),
               useRerank: state.hitUseRerank,
+              includeGroupMemory: state.hitIncludeGroupMemory,
               intent: state.hitIntent,
               tags: tagsArr,
               ext: state.hitExt,
@@ -2557,9 +3751,10 @@ export async function mount(root, api) {
   const onKeyDown = (e) => {
     if (disposed) return;
     if (e.key === "Escape") {
-      if (state.detailDoc || state.importOpen) {
+      if (state.detailDoc || state.importOpen || state.memoryDrawerOpen) {
         state.detailDoc = null;
         state.importOpen = false;
+        state.memoryDrawerOpen = false;
         render();
       }
       return;

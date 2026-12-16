@@ -100,11 +100,11 @@ export function buildGroupBrainProtocol({ roomId = "", roomTitle = "" } = {}) {
   return [
     "## 外脑知识库协作规范（External Brain MCP）",
     `1. ${scopeHint}`,
-    "2. 遇到规范、架构、历史资料、PDF 手册或项目背景问题时，先调用 `kb_search(query, intent/tags)` 查询外脑索引卡（注意查看返回的知识库 Context 指引），必要时用 `kb_list()` 查看已挂载的知识库。",
-    "3. 命中多张卡片时优先用 `kb_batch_get(docs)` 一次批量读取，或调 `kb_get_doc_index(doc)` 查看完整章节/页码大纲、关联卡片（`[[wikilinks]]` / 反向链接）与真实本地路径：",
+    "2. 遇到规范、架构、历史资料、PDF 手册、文件夹目录或项目背景问题时，先调用 `kb_search(query, intent/tags)` 查询外脑索引卡（注意同时查看返回的知识库 Context 指引与「⚠️ 群记忆最新校正/规则」，如有冲突优先遵循最新群记忆校正），必要时用 `kb_list()` 查看已挂载的知识库。",
+    "3. 命中目录总览卡（MOC）或多张卡片时，优先用 `kb_get_doc_index(doc)` 查看子目录清单与 `[[wikilinks]]` 反向链接，再用 `kb_batch_get(docs)` 一次批量读取：",
     "   - 若为 Markdown/纯文本，可调用 `kb_read_content(doc, heading/startLine)` 获取带行号的局部正文；",
     "   - 若为未解析的 PDF/二进制原件，直接用自身文件/PDF 阅读能力打开返回的 `filePath` 并参考页码提示定位。",
-    "4. 讨论中若新产出重要文档路径、结论或补齐了 `kb_get_gaps()` 里的知识缺口，可调用 `kb_upsert_index(...)` 沉淀回外脑（支持 `[[doc-xxxxxx]]` 互链，自动防重并保留修订历史）。",
+    "4. **双轨沉淀分工**：长文档、目录索引、SOP 或补齐 `kb_get_gaps()` 缺口调用 `kb_upsert_index(...)` 沉淀进外脑；一句话高频红线、最新纠错或短期状态请在群内按 `规则：` / `决策：` / `纠错：` 格式输出，方便增强记忆库（`group-memory`）提炼并注入群共享记忆。",
   ].join("\n");
 }
 
@@ -168,4 +168,60 @@ export function buildMcpSnippets({
     stdio,
     protocol: buildGroupBrainProtocol({ roomId, roomTitle }),
   };
+}
+
+export async function callCodexHostGroupRpc(method, args = {}) {
+  const rpcId = `ekb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const res = await fetch(`api/codexhost/${method}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      type: "client-request",
+      rpcId,
+      method,
+      payload: { args },
+    }),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const result = data?.result;
+  if (!res.ok || !result || result.ok === false) {
+    throw new Error(result?.error || data?.error || `HTTP ${res.status}`);
+  }
+  return result.value;
+}
+
+export async function readGroupSharedMemory(roomId) {
+  const groupId = String(roomId || "").trim().toLowerCase();
+  if (!groupId) {
+    return { liveAvailable: false, content: "", version: 0, maxBytes: 4096 };
+  }
+  try {
+    const [memRes, groupRes] = await Promise.all([
+      callCodexHostGroupRpc("groups/memory/read", { groupId }),
+      callCodexHostGroupRpc("groups/get", { groupId }).catch(() => null),
+    ]);
+    const content = String(memRes?.content ?? memRes?.memory?.content ?? "");
+    const version = Number(memRes?.version ?? memRes?.memoryVersion ?? groupRes?.memoryVersion ?? 0);
+    const rawLimit = Number(memRes?.maxBytes ?? groupRes?.memoryMaxBytes ?? 4096);
+    const maxBytes = Number.isInteger(rawLimit) && rawLimit >= 1024 ? rawLimit : 4096;
+    return { liveAvailable: true, content, version, maxBytes };
+  } catch {
+    return { liveAvailable: false, content: "", version: 0, maxBytes: 4096 };
+  }
+}
+
+export async function writeGroupSharedMemory(roomId, { content, expectedVersion } = {}) {
+  const groupId = String(roomId || "").trim().toLowerCase();
+  const args = { groupId, content: String(content ?? "") };
+  if (Number.isInteger(expectedVersion) && expectedVersion >= 0) {
+    args.expectedVersion = expectedVersion;
+  }
+  return await callCodexHostGroupRpc("groups/memory/update", args);
 }

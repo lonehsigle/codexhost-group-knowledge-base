@@ -7,7 +7,14 @@
  */
 
 import { mount as mountFullPage } from "../page/index.mjs";
-import { buildMcpSnippets, cleanJson, copyToClipboard, escapeHtml } from "../shared/format.mjs";
+import {
+  buildMcpSnippets,
+  cleanJson,
+  copyToClipboard,
+  escapeHtml,
+  readGroupSharedMemory,
+  writeGroupSharedMemory,
+} from "../shared/format.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 
 const STRIP_ICON_SVG =
@@ -83,6 +90,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     data: null,
     searchQuery: "",
     searchHits: null,
+    searchMemoryHits: [],
     quickOpen: false,
     quickPrefillTitle: "",
     quickPrefillProblems: "",
@@ -185,6 +193,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
           <div class="ekb-side-row" style="margin-top:2px">
             <button type="button" class="ekb-side-btn ekb-side-btn-primary" data-side-copy-mcp>${escapeHtml(t("sidebar.copyMcp"))}</button>
             <button type="button" class="ekb-side-btn" data-side-copy-proto>${escapeHtml(t("sidebar.copyProto"))}</button>
+            ${roomId ? `<button type="button" class="ekb-side-btn ekb-side-btn-indigo" data-side-sync-nav>同步导航卡</button>` : ""}
           </div>
         </div>
 
@@ -196,6 +205,19 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
             <input class="ekb-side-input" style="flex:1" name="q" placeholder="${escapeHtml(t("sidebar.quickSearch"))}" value="${escapeHtml(state.searchQuery)}" />
             <button type="submit" class="ekb-side-btn">${escapeHtml(t("sidebar.searchBtn"))}</button>
           </form>
+          ${
+            state.searchMemoryHits?.length > 0
+              ? `
+            <div class="ekb-side-mem-alert" data-side-memory-alert>
+              <strong>${state.searchMemoryHits.some((m) => m.isOverrideAlert) ? "⚠️ 群记忆最新校正/规则" : "🧠 群记忆关联召回"}</strong>
+              ${state.searchMemoryHits
+                .slice(0, 2)
+                .map((m) => `<div>[${escapeHtml(m.kind)}] ${escapeHtml(m.text.slice(0, 96))}${m.text.length > 96 ? "…" : ""}</div>`)
+                .join("")}
+            </div>
+          `
+              : ""
+          }
           ${
             state.searchHits
               ? state.searchHits.length === 0
@@ -226,9 +248,21 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
             ${openGaps
               .map(
                 (gap) => `
-              <div class="ekb-side-gap">
-                <span class="ekb-side-gap-text" title="${escapeHtml(gap.query)}">${escapeHtml(gap.query)} <span class="ekb-side-muted">×${gap.missCount}</span></span>
-                <button type="button" class="ekb-side-btn" data-side-fill-gap="${escapeHtml(gap.id)}" data-side-gap-query="${escapeHtml(gap.query)}">${escapeHtml(t("sidebar.gapFill"))}</button>
+              <div class="ekb-side-gap-wrap">
+                <div class="ekb-side-row" style="justify-content:space-between;flex-wrap:nowrap">
+                  <span class="ekb-side-gap-text" title="${escapeHtml(gap.query)}">${escapeHtml(gap.query)} <span class="ekb-side-muted">×${gap.missCount}</span></span>
+                  <button type="button" class="ekb-side-btn" data-side-fill-gap="${escapeHtml(gap.id)}" data-side-gap-query="${escapeHtml(gap.query)}">${escapeHtml(t("sidebar.gapFill"))}</button>
+                </div>
+                ${
+                  gap.memoryClues?.length
+                    ? `
+                  <div class="ekb-side-gap-clue">
+                    <span>💡 群记忆有 ${gap.memoryClues.length} 条线索</span>
+                    <button type="button" class="ekb-side-btn ekb-side-btn-indigo" style="padding:2px 6px;font-size:10.5px" data-side-promote-gap="${escapeHtml(gap.id)}">用记忆补</button>
+                  </div>
+                `
+                    : ""
+                }
               </div>
             `,
               )
@@ -274,6 +308,62 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
       await copyToClipboard(snippets.protocol);
       showToast(t("sidebar.toastProto"));
     });
+    root.querySelector("[data-side-sync-nav]")?.addEventListener("click", async () => {
+      if (!roomId) return;
+      try {
+        const mem = await readGroupSharedMemory(roomId);
+        const preview = await invoke("room.previewNavCard", {
+          roomId,
+          currentContent: mem.content,
+          limit: mem.maxBytes,
+          locale: state.locale,
+        });
+        if (!preview.ok) {
+          state.error = preview.message || "导航卡同步失败";
+          render();
+          return;
+        }
+        if (!mem.liveAvailable) {
+          await copyToClipboard(preview.sectionPreview || preview.next || "");
+          showToast("已复制外脑导航卡段落");
+          return;
+        }
+        await writeGroupSharedMemory(roomId, {
+          content: preview.next,
+          expectedVersion: mem.version,
+        });
+        showToast(
+          preview.hasGroupMemorySection
+            ? "已同步外脑导航卡（完整保留 group-memory）"
+            : "已同步外脑导航卡到群共享记忆",
+        );
+      } catch (err) {
+        state.error = err instanceof Error ? err.message : String(err);
+        render();
+      }
+    });
+    root.querySelectorAll("[data-side-promote-gap]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const gapId = btn.getAttribute("data-side-promote-gap");
+        const gap = (d?.openGaps || []).find((g) => g.id === gapId);
+        if (!gap || !gap.memoryClues?.length) return;
+        try {
+          const targetKbId = d?.mountedKbs?.[0]?.id || allKbs[0]?.id;
+          await invoke("memory.promote", {
+            kbId: targetKbId,
+            entries: gap.memoryClues,
+            title: gap.query,
+            resolveGapId: gap.id,
+            resolveGapQuery: gap.query,
+          });
+          await refresh();
+          showToast("已用群记忆线索补齐缺口");
+        } catch (err) {
+          state.error = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      });
+    });
     root.querySelector("[data-side-toggle-quick]")?.addEventListener("click", () => {
       state.quickOpen = !state.quickOpen;
       if (!state.quickOpen) {
@@ -315,6 +405,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
       state.searchQuery = q;
       if (!q) {
         state.searchHits = null;
+        state.searchMemoryHits = [];
         render();
         return;
       }
@@ -323,8 +414,10 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
         roomId: roomId || undefined,
         topK: 5,
         recordGaps: true,
+        includeGroupMemory: true,
       });
       state.searchHits = res.hits || [];
+      state.searchMemoryHits = res.memoryHits || [];
       if (res.gapRecorded) {
         await refresh();
       } else {

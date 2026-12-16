@@ -874,3 +874,191 @@
   padding: 4px 8px;
   border-radius: 6px;
 }
+
+/* v1.2.0 Additions: Folder / Archive Sources, MOC Badge, Group Memory Collaboration & Nav Card Sync */
+
+.ekb-ext-moc {
+  background: var(--ekb-accent-soft);
+  color: var(--ekb-accent-strong);
+}
+
+.ekb-folder-bar {
+  border: 1px solid var(--ekb-border);
+  border-radius: var(--ekb-radius-sm);
+  background: var(--ekb-surface-2);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.ekb-folder-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.ekb-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ekb-folder-item {
+  border: 1px solid var(--ekb-border);
+  border-radius: 7px;
+  background: var(--ekb-surface);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ekb-folder-info {
+  min-width: 0;
+  flex: 1 1 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ekb-preview-list {
+  max-height: 230px;
+  overflow-y: auto;
+  border: 1px solid var(--ekb-border);
+  border-radius: var(--ekb-radius-sm);
+  background: var(--ekb-surface);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ekb-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ekb-preview-row:hover {
+  background: var(--ekb-surface-2);
+}
+
+.ekb-preview-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.ekb-memory-hits-box {
+  border: 1px solid rgba(217, 119, 6, 0.42);
+  border-radius: var(--ekb-radius-sm);
+  background: var(--ekb-amber-soft);
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ekb-memory-hits-box.neutral {
+  border-color: rgba(79, 70, 229, 0.34);
+  background: var(--ekb-indigo-soft);
+}
+
+.ekb-memory-hit-row {
+  border: 1px solid var(--ekb-border);
+  border-radius: 7px;
+  background: var(--ekb-surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ekb-gap-card-col {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.ekb-gap-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ekb-gap-clue {
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--ekb-indigo-soft);
+  color: var(--ekb-text);
+  border: 1px solid rgba(79, 70, 229, 0.24);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ekb-nav-sync-card {
+  background: var(--ekb-surface-2);
+  border: 1px solid var(--ekb-border);
+  border-radius: var(--ekb-radius);
+  padding: 13px;
+  margin-top: 14px;
+}
+
+.ekb-budget-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ekb-surface);
+  border: 1px solid var(--ekb-border);
+  overflow: hidden;
+  width: 100%;
+  margin: 7px 0 9px;
+}
+
+.ekb-budget-fill {
+  height: 100%;
+  background: var(--ekb-accent);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.ekb-budget-fill.warn {
+  background: var(--ekb-amber);
+}
+
+.ekb-budget-fill.over {
+  background: var(--ekb-red);
+}
+
+.ekb-mem-item {
+  border: 1px solid var(--ekb-border);
+  border-radius: var(--ekb-radius-sm);
+  padding: 9px 11px;
+  background: var(--ekb-surface);
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+
+.ekb-mem-item.selected {
+  border-color: var(--ekb-indigo);
+  background: var(--ekb-indigo-soft);
+}

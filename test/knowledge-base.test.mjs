@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { deflateRawSync, gzipSync } from "node:zlib";
+import { parseArchiveBuffer } from "../backend/archive.mjs";
+import {
+  buildKbNavigationCardBody,
+  formatDocAsGroupMemoryLine,
+  GroupMemoryBridge,
+  projectKbNavCard,
+} from "../backend/group-memory-bridge.mjs";
 import { activate } from "../backend/index.mjs";
 import { McpKnowledgeServer } from "../backend/mcp-server.mjs";
 import { embedDocument, searchKnowledgeBases } from "../backend/retrieval.mjs";
@@ -889,4 +899,539 @@ test("v1.1.0 Non-blocking activate(ctx): returns immediately under slow IPC & ha
     await dispose();
     await env.cleanup();
   }
+});
+
+// -------------------- v1.2.0 Test Helpers --------------------
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildTestZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data || ""), "utf8");
+    const method = entry.deflate ? 8 : 0;
+    const compBuf = method === 8 ? deflateRawSync(rawBuf) : rawBuf;
+    const crc = crc32(rawBuf);
+    const flags = 0x0800; // UTF-8 filename flag
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compBuf.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+    localParts.push(local, compBuf);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(flags, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compBuf.length, 20);
+    central.writeUInt32LE(rawBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centralParts.push(central);
+
+    offset += local.length + compBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function buildTestTarGz(entries) {
+  const blocks = [];
+  for (const entry of entries) {
+    const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data || ""), "utf8");
+    const header = Buffer.alloc(512, 0);
+    Buffer.from(entry.name, "utf8").copy(header, 0, 0, 100);
+    Buffer.from("0000644\0", "ascii").copy(header, 100);
+    Buffer.from("0000000\0", "ascii").copy(header, 108);
+    Buffer.from("0000000\0", "ascii").copy(header, 116);
+    Buffer.from(`${dataBuf.length.toString(8).padStart(11, "0")}\0`, "ascii").copy(header, 124);
+    Buffer.from(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, "0")}\0`, "ascii").copy(header, 136);
+    header.fill(0x20, 148, 156);
+    header[156] = "0".charCodeAt(0);
+    Buffer.from("ustar\0", "ascii").copy(header, 257);
+    Buffer.from("00", "ascii").copy(header, 263);
+
+    let checksum = 0;
+    for (let i = 0; i < 512; i += 1) checksum += header[i];
+    Buffer.from(`${checksum.toString(8).padStart(6, "0")}\0 `, "ascii").copy(header, 148);
+
+    blocks.push(header, dataBuf);
+    const rem = dataBuf.length % 512;
+    if (rem > 0) blocks.push(Buffer.alloc(512 - rem, 0));
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(blocks));
+}
+
+function createMockGroupMemoryDb(hostDataDir, snapshots) {
+  const gmDir = path.join(hostDataDir, "host-extension-data", "group-memory");
+  return mkdir(gmDir, { recursive: true }).then(() => {
+    const dbPath = path.join(gmDir, "memory.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS snapshots (
+        scope TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        updated INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        items TEXT NOT NULL,
+        PRIMARY KEY (scope, version)
+      );
+      CREATE VIEW IF NOT EXISTS latest AS
+        SELECT s.* FROM snapshots s
+        JOIN (SELECT scope, MAX(version) AS version FROM snapshots GROUP BY scope) m
+        ON s.scope = m.scope AND s.version = m.version;
+    `);
+    const ins = db.prepare(
+      "INSERT INTO snapshots (scope, version, title, updated, action, items) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    for (const snap of snapshots) {
+      ins.run(
+        snap.scope,
+        snap.version ?? 1,
+        snap.title,
+        snap.updated ?? Date.now(),
+        snap.action ?? "seed",
+        JSON.stringify(snap.items || []),
+      );
+    }
+    db.close();
+    return dbPath;
+  });
+}
+
+// -------------------- v1.2.0 Tests --------------------
+
+test("v1.2.0 Archives & Folder Bundle: zero-dep .zip/.tar.gz unpack, Zip Slip guard, junk filter & auto Folder MOC", async () => {
+  const env = await createTempEnv();
+  try {
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = store.listKnowledgeBases()[0];
+
+    // 1. Zip Slip traversal entries are safely ignored / never escape destination
+    const zipBuf = buildTestZip([
+      {
+        name: "docs-pack/guides/支付架构说明.md",
+        data: "# 支付架构说明\n\n介绍多活支付网关。\n\n## 签名校验\n使用 HMAC-SHA256。",
+        deflate: true,
+      },
+      {
+        name: "docs-pack/specs/merchant-v3.pdf",
+        data: Buffer.from("%PDF-1.4\n% unparsed pdf in zip\n%%EOF\n"),
+        deflate: false,
+      },
+      { name: "docs-pack/.DS_Store", data: Buffer.from([1, 2, 3]), deflate: false },
+      { name: "__MACOSX/docs-pack/._junk.md", data: "mac junk", deflate: false },
+      { name: "../../evil-escape.md", data: "traversal attempt", deflate: false },
+    ]);
+
+    const parsedZip = parseArchiveBuffer(zipBuf, "docs-pack.zip", { extractData: false });
+    assert.equal(parsedZip.format, "zip");
+    assert.equal(parsedZip.fileCount, 2);
+    assert.ok(parsedZip.ignoredCount >= 3);
+    assert.ok(!parsedZip.entries.some((e) => e.relPath.includes("evil-escape")));
+
+    const zipRes = await store.importArchiveUpload({
+      kbId: kb.id,
+      fileName: "docs-pack.zip",
+      base64Data: zipBuf.toString("base64"),
+      autoMoc: true,
+      tags: ["资料包"],
+    });
+    assert.equal(zipRes.createdCount, 2);
+    assert.equal(zipRes.pdfPaths.length, 1);
+    assert.ok(zipRes.mocDocId);
+
+    const mocDoc = store.getDocument(zipRes.mocDocId);
+    assert.equal(mocDoc.sourceType, "dir_ref");
+    assert.ok(mocDoc.links.length >= 2, "Folder MOC card should contain [[doc-xxxxxx]] wikilinks to children");
+
+    // 2. .tar.gz archive unpack & auto-index
+    const tgzBuf = buildTestTarGz([
+      { name: "ops-kit/deploy.md", data: "# 部署清单\n\n## 回滚检查\n验证健康探针。" },
+      { name: "ops-kit/manual.pdf", data: "%PDF-1.4\n%%EOF\n" },
+    ]);
+    const tgzRes = await store.importArchiveUpload({
+      kbId: kb.id,
+      fileName: "ops-kit.tar.gz",
+      base64Data: tgzBuf.toString("base64"),
+      autoMoc: true,
+    });
+    assert.equal(tgzRes.createdCount, 2);
+    assert.equal(tgzRes.source.kind, "archive");
+    assert.ok(tgzRes.mocDocId);
+
+    // 3. Browser uploaded folder bundle (webkitdirectory / drag-drop)
+    const bundleRes = await store.importUploadedFolderBundle({
+      kbId: kb.id,
+      folderName: "前端组件库文档",
+      files: [
+        {
+          relPath: "ui-docs/buttons/primary.md",
+          textContent: "# 主按钮规范\n\n用于核心 CTA 动作。",
+        },
+        {
+          relPath: "ui-docs/.DS_Store",
+          textContent: "junk",
+        },
+      ],
+      autoMoc: true,
+    });
+    assert.equal(bundleRes.createdCount, 1);
+    assert.equal(bundleRes.source.kind, "uploaded_bundle");
+    assert.ok(bundleRes.source.rootPath.startsWith(store.vaultDir));
+
+    store.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("v1.2.0 Local Folder Mount & Incremental Sync: zero-copy index, preserves human notes, marks missing & MCP folderChildren", async () => {
+  const env = await createTempEnv();
+  try {
+    const localFolder = path.join(env.docsDir, "team-wiki");
+    await mkdir(path.join(localFolder, "backend"), { recursive: true });
+    await mkdir(path.join(localFolder, "specs"), { recursive: true });
+
+    const authFile = path.join(localFolder, "backend", "auth.md");
+    const oldFile = path.join(localFolder, "backend", "legacy.md");
+    const pdfFile = path.join(localFolder, "specs", "payment.pdf");
+    await writeFile(authFile, "# 认证规范\n\n## Token 结构\nJWT RS256。\n");
+    await writeFile(oldFile, "# 废弃接口\n\n旧版 V1 接口说明。\n");
+    await writeFile(pdfFile, Buffer.from("%PDF-1.4\n%%EOF\n"));
+    await writeFile(path.join(localFolder, ".DS_Store"), Buffer.from([0, 1]));
+
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = store.listKnowledgeBases()[0];
+
+    const mounted = await store.importLocalFolder({
+      kbId: kb.id,
+      dirPath: localFolder,
+      name: "团队技术 Wiki",
+      autoMoc: true,
+      tags: ["wiki"],
+    });
+    assert.equal(mounted.createdCount, 3);
+    assert.equal(mounted.source.kind, "local_dir");
+    assert.equal(mounted.pdfPaths.length, 1);
+    assert.ok(mounted.mocDocId);
+
+    // Human edits notes & problems on auth.md card — must be preserved across sync
+    const childrenBefore = store.listDocumentsByFolderSource(mounted.source.id);
+    const authDoc = childrenBefore.find((d) => d.relPath === "backend/auth.md");
+    assert.ok(authDoc);
+    assert.equal(authDoc.sourceType, "file_ref");
+    await store.updateDocumentIndex(authDoc.id, {
+      notes: "人工补充：生产密钥每 90 天轮换一次。",
+      problems: ["JWT 密钥多久轮换一次？"],
+    });
+
+    // Mutate folder: update auth.md (bump mtime), delete legacy.md, add new-guide.md
+    await writeFile(authFile, "# 认证规范 v2\n\n## Token 结构\nJWT RS256。\n\n## 刷新机制\n支持静默续期。\n");
+    const future = new Date(Date.now() + 10_000);
+    await utimes(authFile, future, future);
+    await unlink(oldFile);
+    await writeFile(path.join(localFolder, "backend", "new-guide.md"), "# 新接入指南\n\n## 第一步\n申请 AppID。\n");
+
+    const synced = await store.syncFolderSource(mounted.source.id);
+    assert.equal(synced.createdCount, 1);
+    assert.equal(synced.updatedCount, 1);
+    assert.equal(synced.missingCount, 1);
+
+    const authAfter = store.getDocument(authDoc.id);
+    assert.equal(authAfter.notes, "人工补充：生产密钥每 90 天轮换一次。");
+    assert.ok(authAfter.problems.some((p) => p.question.includes("90") || p.question.includes("轮换")));
+    assert.ok(authAfter.outline.some((o) => o.title.includes("刷新机制")));
+
+    const legacyAfter = store
+      .listDocumentsByFolderSource(mounted.source.id)
+      .find((d) => d.relPath === "backend/legacy.md");
+    assert.equal(legacyAfter.status, "missing");
+
+    // Verify MCP kb_get_doc_index returns folderChildren for the MOC card
+    const mcp = new McpKnowledgeServer({ store, hostDataDir: env.hostDataDir });
+    const status = await mcp.start({ port: 0, token: "" });
+    try {
+      const mocDoc = store.getDocument(mounted.mocDocId);
+      const res = await fetch(`http://127.0.0.1:${status.port}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "kb_get_doc_index", arguments: { doc: mocDoc.shortId } },
+        }),
+      });
+      const json = await res.json();
+      const children = json.result.structuredContent.folderChildren || [];
+      assert.equal(children.length, 3);
+      assert.ok(children.some((c) => c.relPath === "backend/new-guide.md"));
+    } finally {
+      await mcp.stop();
+    }
+
+    store.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("v1.2.0 GroupMemoryBridge: read-only recall, override alert, room isolation, gap clue promotion & rule formatting", async () => {
+  const env = await createTempEnv();
+  const roomA = "11111111-aaaa-4111-8111-111111111111";
+  const roomB = "22222222-bbbb-4222-8222-222222222222";
+  const now = Date.now();
+
+  // Build enough extra entries in roomA to trigger 4 KiB overflow estimation
+  const fillerEntries = Array.from({ length: 24 }, (_, idx) => ({
+    id: `fill-${idx}`,
+    kind: "pattern",
+    text: `常规排障记录 #${idx}：检查微服务指标、日志采样与链路追踪标签配置，确保可观测性完整且不超出配额上限。`,
+    helpful: 0,
+    harmful: 0,
+    pinned: false,
+    archived: false,
+    updated: now - (idx + 10) * 86_400_000,
+    seq: idx + 1,
+  }));
+
+  await createMockGroupMemoryDb(env.hostDataDir, [
+    {
+      scope: `group:${roomA}`,
+      title: "核心后端群",
+      items: [
+        {
+          id: "corr-1",
+          kind: "correction",
+          text: "支付回调签名验证已升级为 HMAC-SHA256，原文档 v2 中的 MD5 签名已废弃禁止使用",
+          helpful: 4,
+          harmful: 0,
+          pinned: true,
+          archived: false,
+          updated: now,
+          seq: 50,
+        },
+        {
+          id: "pat-gap",
+          kind: "pattern",
+          text: "灰度发布回滚操作步骤：先将 canary 流量切回 0%，再执行 helm rollback pay-api",
+          helpful: 3,
+          harmful: 0,
+          pinned: false,
+          archived: false,
+          updated: now - 3600_000,
+          seq: 48,
+        },
+        ...fillerEntries,
+      ],
+    },
+    {
+      scope: `group:${roomB}`,
+      title: "保密产品群",
+      items: [
+        {
+          id: "secret-b",
+          kind: "correction",
+          text: "支付回调签名绝密测试方案仅限保密产品群内部可见",
+          helpful: 5,
+          harmful: 0,
+          pinned: true,
+          archived: false,
+          updated: now,
+          seq: 10,
+        },
+      ],
+    },
+    {
+      scope: "global",
+      title: "全局规则",
+      items: [
+        {
+          id: "rule-global",
+          kind: "rule",
+          text: "禁止在任何外脑索引卡中明文保存生产密钥",
+          helpful: 5,
+          harmful: 0,
+          pinned: true,
+          archived: false,
+          updated: now,
+          seq: 60,
+        },
+      ],
+    },
+  ]);
+
+  const handlers = new Map();
+  let savedSettings = { mcpEnabled: true, mcpPort: 39831, mcpToken: "", mirrorIndexMarkdown: true };
+  const dispose = await activate({
+    dataDir: env.extDataDir,
+    handle: (m, fn) => handlers.set(m, fn),
+    readSettings: async () => savedSettings,
+    writeSettings: async (next) => {
+      savedSettings = { ...next };
+    },
+  });
+
+  try {
+    const ov = await handlers.get("overview.get")();
+    assert.equal(ov.memoryBridge.available, true);
+    assert.equal(ov.memoryBridge.libraryCount, 3);
+    const defaultKbId = ov.kbs[0].id;
+
+    // Verify 4 KiB overflow detection on roomA
+    const memList = await handlers.get("memory.list")({ scope: `group:${roomA}`, limit: 100 });
+    assert.ok(memList.entries.some((e) => e.isOverflow), "Should detect 4 KiB overflow items");
+
+    // Seed an older KB doc on payment signature
+    const docRes = await handlers.get("doc.create")({
+      kbId: defaultKbId,
+      sourceType: "note",
+      title: "支付回调签名验证规范 v2",
+      summary: "旧版说明使用 MD5 验签，上线前务必核对最新规则。",
+      problems: ["支付回调签名怎么验证？"],
+      tags: ["支付"],
+    });
+
+    // 1. Unified search in roomA returns override alert from roomA and NEVER leaks roomB
+    const hitRes = await handlers.get("search.hitTest")({
+      query: "支付回调签名验证",
+      roomId: roomA,
+      includeGroupMemory: true,
+    });
+    assert.ok(hitRes.hits.length >= 1);
+    assert.ok(hitRes.memoryOverrides.length >= 1);
+    assert.ok(hitRes.memoryOverrides.some((m) => m.text.includes("HMAC-SHA256")));
+    assert.ok(!hitRes.memoryHits.some((m) => m.scope === `group:${roomB}`), "Must strictly isolate other rooms");
+    assert.match(hitRes.mcpPreviewText, /Group Memory Latest Rules\/Corrections/u);
+
+    // 2. Knowledge gap records miss and surfaces `memoryClues` from group-memory, then promotes & resolves gap
+    await handlers.get("search.hitTest")({
+      query: "灰度发布回滚操作步骤",
+      roomId: roomA,
+      recordGaps: true,
+    });
+    const ovWithGap = await handlers.get("overview.get")();
+    const gap = ovWithGap.openGaps.find((g) => g.query.includes("灰度发布回滚"));
+    assert.ok(gap);
+    assert.ok(gap.memoryClues.length >= 1);
+    assert.match(gap.memoryClues[0].text, /helm rollback/u);
+
+    const promoted = await handlers.get("memory.promote")({
+      kbId: defaultKbId,
+      entries: gap.memoryClues,
+      title: gap.query,
+      resolveGapId: gap.id,
+      resolveGapQuery: gap.query,
+    });
+    assert.equal(promoted.document.createdBy, "group-memory-promote");
+    const ovAfterPromote = await handlers.get("overview.get")();
+    assert.ok(!ovAfterPromote.openGaps.some((g) => g.id === gap.id), "Gap should be resolved after promotion");
+
+    // 3. Cold-to-warm rule line strictly matches group-memory `extract()` regex
+    const ruleRes = await handlers.get("doc.formatMemoryRule")({
+      docId: docRes.document.id,
+      kind: "rule",
+      locale: "zh-CN",
+    });
+    assert.match(ruleRes.line, /^规则：.+（详见外脑 \[doc-[a-f0-9]{6}\] .+）$/u);
+
+    const ruleEn = formatDocAsGroupMemoryLine(docRes.document, { kind: "decision", locale: "en" });
+    assert.match(ruleEn, /^Decision: .+\(see External Brain \[doc-[a-f0-9]{6}\] .+\)$/u);
+  } finally {
+    await dispose();
+    await env.cleanup();
+  }
+});
+
+test("v1.2.0 Shared Memory Nav Card Projection: coexists cleanly with group-memory marker, handles remove, edited & full guards", () => {
+  const roomId = "33333333-cccc-4333-8333-333333333333";
+  const gmBody = "### 群聊记忆\n- [规则] 严禁明文保存私钥\n";
+  const gmHash = createHash("sha256").update(`group:${roomId}${gmBody}`).digest("hex");
+  const gmBlock = `<!-- group-memory:v1:2:${gmHash} -->\n${gmBody}<!-- group-memory:end -->`;
+  const initialSharedMemory = `团队手写置顶说明：请先读外脑再提问。\n\n${gmBlock}`;
+
+  const navBody1 = buildKbNavigationCardBody({
+    roomId,
+    mountedKbs: [{ name: "后端外脑", slug: "backend", docCount: 12, agentContext: "优先查最新架构规范" }],
+    topDocs: [{ shortId: "doc-112233", title: "支付网关接口规范 v2" }],
+    openGapCount: 1,
+    locale: "zh-CN",
+  });
+
+  // 1. Insert alongside existing group-memory block
+  const p1 = projectKbNavCard({ roomId, currentContent: initialSharedMemory, sectionBody: navBody1, limit: 4096 });
+  assert.equal(p1.ok, true);
+  assert.equal(p1.hasGroupMemorySection, true);
+  assert.equal(p1.hasExistingKbSection, false);
+  assert.ok(p1.next.includes(gmBlock), "Must preserve group-memory block byte-for-byte");
+  assert.ok(p1.next.includes("<!-- group-kb:v1:"));
+  assert.ok(p1.next.includes("<!-- group-kb:end -->"));
+  assert.ok(p1.next.includes("团队手写置顶说明"));
+
+  // 2. Idempotent in-place update without duplicating markers or disturbing group-memory
+  const navBody2 = buildKbNavigationCardBody({
+    roomId,
+    mountedKbs: [{ name: "后端外脑", slug: "backend", docCount: 15 }],
+    topDocs: [{ shortId: "doc-aabbcc", title: "目录总览：架构文档" }],
+    openGapCount: 0,
+    locale: "zh-CN",
+  });
+  const p2 = projectKbNavCard({ roomId, currentContent: p1.next, sectionBody: navBody2, limit: 4096 });
+  assert.equal(p2.ok, true);
+  assert.equal(p2.hasExistingKbSection, true);
+  assert.ok(p2.next.includes(gmBlock));
+  assert.equal(p2.next.split("<!-- group-kb:end -->").length - 1, 1);
+  assert.ok(p2.next.includes("目录总览：架构文档"));
+
+  // 3. Clean removal restores exact original content
+  const pRemove = projectKbNavCard({ roomId, currentContent: p2.next, remove: true, limit: 4096 });
+  assert.equal(pRemove.ok, true);
+  assert.equal(pRemove.next, initialSharedMemory);
+
+  // 4. Tampering with the group-kb section triggers `edited` guard
+  const tampered = p2.next.replace("目录总览：架构文档", "手工篡改后的文本");
+  const pEdited = projectKbNavCard({ roomId, currentContent: tampered, sectionBody: navBody2, limit: 4096 });
+  assert.equal(pEdited.ok, false);
+  assert.equal(pEdited.error, "edited");
+
+  // 5. Exceeding byte budget triggers `full` guard
+  const hugePrefix = `${"甲".repeat(360)}\n\n${gmBlock}`;
+  const pFull = projectKbNavCard({ roomId, currentContent: hugePrefix, sectionBody: navBody2, limit: 1024 });
+  assert.equal(pFull.ok, false);
+  assert.equal(pFull.error, "full");
 });

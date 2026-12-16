@@ -210,3 +210,35 @@
 .ekb-side-root[data-ekb-theme="dark"] .ekb-side-toast {
   color: #042f2e;
 }
+
+/* v1.2.0 Group Memory Collaboration Compact Styles */
+
+.ekb-side-mem-alert {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(217, 119, 6, 0.38);
+  background: var(--ekbs-amber-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+}
+
+.ekb-side-gap-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  background: var(--ekbs-amber-soft);
+}
+
+.ekb-side-gap-clue {
+  font-size: 11px;
+  color: var(--ekbs-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}

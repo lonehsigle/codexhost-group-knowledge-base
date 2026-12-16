@@ -375,6 +375,8 @@ export async function searchKnowledgeBases(
     keywordWeight = null,
     recordGaps = false,
     trackHits = false,
+    groupMemoryBridge = null,
+    includeGroupMemory = true,
     fetchImpl = fetch,
   } = {},
 ) {
@@ -428,6 +430,8 @@ export async function searchKnowledgeBases(
       warning: null,
       gapRecorded: false,
       kbContexts: [],
+      memoryHits: [],
+      memoryOverrides: [],
       hits: [],
     };
   }
@@ -673,6 +677,25 @@ export async function searchKnowledgeBases(
     .filter((kb) => kb.agentContext && (hitKbIds.size === 0 || hitKbIds.has(kb.id)))
     .map((kb) => ({ kbId: kb.id, kbSlug: kb.slug, kbName: kb.name, context: kb.agentContext }));
 
+  // 6. Optional read-only joint recall from sibling `group-memory` extension (warm/overflow/override memories)
+  let memoryHits = [];
+  let memoryOverrides = [];
+  if (includeGroupMemory && groupMemoryBridge?.isAvailable?.()) {
+    try {
+      memoryHits = groupMemoryBridge.searchMemories({
+        query: cleanQuery,
+        roomId: roomId || "",
+        includeGlobal: true,
+        includeProjects: true,
+        topK: 5,
+      });
+      memoryOverrides = memoryHits.filter((m) => m.isOverrideAlert);
+    } catch {
+      memoryHits = [];
+      memoryOverrides = [];
+    }
+  }
+
   return {
     query: cleanQuery,
     intent: cleanIntent,
@@ -683,6 +706,8 @@ export async function searchKnowledgeBases(
     warning,
     gapRecorded,
     kbContexts,
+    memoryHits,
+    memoryOverrides,
     hits: finalHits,
   };
 }
@@ -710,6 +735,17 @@ export function formatSearchHitsMarkdown(result) {
     lines.push("KB Context Guidance:");
     for (const ctx of result.kbContexts) {
       lines.push(`- [${ctx.kbName} (${ctx.kbSlug})]: ${ctx.context}`);
+    }
+  }
+  if (result.memoryHits?.length) {
+    lines.push(
+      result.memoryOverrides?.length
+        ? "⚠️ Group Memory Latest Rules/Corrections (prefer these over older static docs when conflicting):"
+        : "Related Group Memory Recall (warm/overflow entries from Memory Library):",
+    );
+    for (const m of result.memoryHits) {
+      const badge = m.isOverrideAlert ? "⚠️ OVERRIDE" : m.isOverflow ? "overflow" : "memory";
+      lines.push(`- [${badge} | ${m.kind} | ${m.scopeTitle}] ${m.text}`);
     }
   }
   if (!result.hits.length) {

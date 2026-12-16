@@ -92,6 +92,11 @@ export const MCP_TOOL_DEFINITIONS = [
           maximum: 1,
           description: "Minimum relevance threshold 0..1.",
         },
+        includeGroupMemory: {
+          type: "boolean",
+          description:
+            "Also recall matching entries and latest rules/corrections from the sibling group-memory library if installed (default true).",
+        },
         topK: { type: "integer", minimum: 1, maximum: 20, description: "Max hits to return (default 6)." },
       },
       required: ["query"],
@@ -426,9 +431,10 @@ function formatDocCardMarkdown(doc, kbName = "", { kbContext = "", related = nul
 }
 
 export class McpKnowledgeServer {
-  constructor({ store, hostDataDir, fetchImpl = fetch }) {
+  constructor({ store, hostDataDir, groupMemoryBridge = null, fetchImpl = fetch }) {
     this.store = store;
     this.hostDataDir = hostDataDir;
+    this.groupMemoryBridge = groupMemoryBridge;
     this.fetchImpl = fetchImpl;
     this.server = null;
     this.port = null;
@@ -611,6 +617,8 @@ export class McpKnowledgeServer {
           useRerank: body.rerank !== false && body.useRerank !== false,
           recordGaps: body.recordGaps !== false,
           trackHits: body.trackHits !== false,
+          groupMemoryBridge: this.groupMemoryBridge,
+          includeGroupMemory: body.includeGroupMemory !== false,
           fetchImpl: this.fetchImpl,
         });
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -957,6 +965,8 @@ export class McpKnowledgeServer {
           intent: args.intent || "",
           recordGaps: true,
           trackHits: true,
+          groupMemoryBridge: this.groupMemoryBridge,
+          includeGroupMemory: args.includeGroupMemory !== false,
           fetchImpl: this.fetchImpl,
         });
         return {
@@ -1007,15 +1017,37 @@ export class McpKnowledgeServer {
           kbIds: kbs.map((k) => k.id),
           limit: 6,
         });
+        const folderChildren =
+          doc.folderSourceId && doc.sourceType === "dir_ref"
+            ? this.store
+                .listDocumentsByFolderSource(doc.folderSourceId, { excludeMoc: true })
+                .filter((c) => c.status !== "missing")
+                .slice(0, 80)
+                .map((c) => ({
+                  docId: c.id,
+                  shortId: c.shortId,
+                  title: c.title,
+                  relPath: c.relPath,
+                  ext: c.ext,
+                  status: c.status,
+                }))
+            : [];
         this.store.recordDocumentHits([doc.id]);
+        let cardMd = formatDocCardMarkdown(doc, kb?.name || "", {
+          kbContext: kb?.agentContext || "",
+          related,
+        });
+        if (folderChildren.length) {
+          cardMd += `\n\n## Folder Children (${folderChildren.length})\n${folderChildren
+            .slice(0, 40)
+            .map((c) => `- [${c.shortId}] ${c.relPath || c.title} (${c.ext || "file"})`)
+            .join("\n")}`;
+        }
         return {
           content: [
             {
               type: "text",
-              text: formatDocCardMarkdown(doc, kb?.name || "", {
-                kbContext: kb?.agentContext || "",
-                related,
-              }),
+              text: cardMd,
             },
           ],
           structuredContent: toJsonSafe({
@@ -1024,6 +1056,7 @@ export class McpKnowledgeServer {
             kbContext: kb?.agentContext || "",
             document: doc,
             related,
+            folderChildren,
           }),
         };
       }
@@ -1249,17 +1282,32 @@ export class McpKnowledgeServer {
 
       if (name === "kb_get_gaps") {
         const { roomId } = await this.#resolveVisibleScope(args, routeScope);
-        const gaps = this.store.listSearchGaps({
-          status: args.status || "open",
-          roomId: roomId || null,
-          limit: args.limit || 15,
-        });
+        const gaps = this.store
+          .listSearchGaps({
+            status: args.status || "open",
+            roomId: roomId || null,
+            limit: args.limit || 15,
+          })
+          .map((g) => ({
+            ...g,
+            memoryClues: this.groupMemoryBridge?.isAvailable?.()
+              ? this.groupMemoryBridge.findCluesForGap({
+                  query: g.query,
+                  roomId: roomId || g.roomId || "",
+                  limit: 2,
+                })
+              : [],
+          }));
         const lines = gaps.length
           ? [
               `Recorded Knowledge Gaps (${gaps.length}, status=${args.status || "open"}):`,
               ...gaps.map(
                 (g, i) =>
-                  `${i + 1}. "${g.query}" (misses=${g.missCount}, bestScore=${g.bestScore}, id=${g.id}, lastSeen=${g.lastSeenAt})`,
+                  `${i + 1}. "${g.query}" (misses=${g.missCount}, bestScore=${g.bestScore}, id=${g.id}, lastSeen=${g.lastSeenAt})${
+                    g.memoryClues?.length
+                      ? `\n   - Group Memory Clues (${g.memoryClues.length}): ${g.memoryClues.map((c) => `[${c.kind}] ${c.text.slice(0, 80)}`).join(" | ")}`
+                      : ""
+                  }`,
               ),
               "\nTip: Use `kb_upsert_index(..., resolveGapId)` to fill a gap and mark it resolved.",
             ]

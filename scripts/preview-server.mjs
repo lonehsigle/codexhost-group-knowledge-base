@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { activate as activateBackend } from "../backend/index.mjs";
 
@@ -12,12 +14,18 @@ const port = Number(process.env.PREVIEW_PORT || 41789);
 const tempRoot = await mkdtemp(path.join(os.tmpdir(), "ekb-preview-"));
 const hostDataDir = path.join(tempRoot, "codexhost-data");
 const extDataDir = path.join(hostDataDir, "host-extension-data", "group-knowledge-base");
+const groupMemDir = path.join(hostDataDir, "host-extension-data", "group-memory");
 const groupsDir = path.join(hostDataDir, "mapping-store", "groups");
 const sampleDocsDir = path.join(tempRoot, "sample-docs");
+const sampleFolderDir = path.join(tempRoot, "sample-folder");
 
 await mkdir(extDataDir, { recursive: true });
+await mkdir(groupMemDir, { recursive: true });
 await mkdir(groupsDir, { recursive: true });
 await mkdir(sampleDocsDir, { recursive: true });
+await mkdir(path.join(sampleFolderDir, "architecture"), { recursive: true });
+await mkdir(path.join(sampleFolderDir, "runbooks"), { recursive: true });
+await mkdir(path.join(sampleFolderDir, "specs"), { recursive: true });
 
 // Seed sample local PDF (binary placeholder) & Markdown files
 const samplePdfPath = path.join(sampleDocsDir, "payment-gateway-v2.pdf");
@@ -37,6 +45,41 @@ await writeFile(
     "同一连接仅允许一个并发续期请求，避免重复失效；若刷新凭据失效则提示重新授权。",
   ].join("\n"),
 );
+
+// Seed sample local folder with nested docs, PDF & macOS junk file (.DS_Store) for folder-mount testing
+await writeFile(
+  path.join(sampleFolderDir, "architecture", "gateway-design.md"),
+  [
+    "# 支付网关高可用架构设计",
+    "",
+    "采用多活边缘网关 + 幂等订单总线，保障回调投递至少一次。",
+    "",
+    "## 1. 幂等键策略",
+    "使用 `merchant_id + out_trade_no` 组合幂等键，Redis 窗口期 24 小时。",
+    "",
+    "## 2. 限流与熔断",
+    "单商户突发超过 800 QPS 自动切换降级队列并触发告警。",
+  ].join("\n"),
+);
+await writeFile(
+  path.join(sampleFolderDir, "runbooks", "incident-checklist.md"),
+  [
+    "# 线上支付告警应急排障手册",
+    "",
+    "用于值班同学在 5 分钟内定位回调超时与签名失败告警。",
+    "",
+    "## 1. 回调超时核查",
+    "检查下游商户响应耗时与死信队列积压条数。",
+    "",
+    "## 2. 签名告警核查",
+    "核对 X-Pay-Timestamp 是否超出 5 分钟防重放窗口。",
+  ].join("\n"),
+);
+await writeFile(
+  path.join(sampleFolderDir, "specs", "settlement-spec-v3.pdf"),
+  Buffer.from("%PDF-1.4\n% Settlement v3 unparsed binary PDF\n%%EOF\n"),
+);
+await writeFile(path.join(sampleFolderDir, ".DS_Store"), Buffer.from([0, 0, 0, 1]));
 
 // Seed two mock CodexHost group rooms
 const room1Id = "11111111-1111-4111-8111-111111111111";
@@ -67,6 +110,170 @@ await writeFile(
   }),
 );
 
+// Seed mock sibling `group-memory` SQLite database (exact schema compatibility)
+function seedMockGroupMemoryDb(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS snapshots (
+      scope TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      updated INTEGER NOT NULL,
+      action TEXT NOT NULL,
+      items TEXT NOT NULL,
+      PRIMARY KEY (scope, version)
+    );
+    CREATE VIEW IF NOT EXISTS latest AS
+      SELECT s.* FROM snapshots s
+      JOIN (SELECT scope, MAX(version) AS version FROM snapshots GROUP BY scope) m
+      ON s.scope = m.scope AND s.version = m.version;
+  `);
+
+  const now = Date.now();
+  const daysAgo = (d) => now - d * 86_400_000;
+  const ins = db.prepare(
+    "INSERT INTO snapshots (scope, version, title, updated, action, items) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+
+  ins.run(
+    `group:${room1Id}`,
+    3,
+    "核心后端架构群",
+    now,
+    "seed",
+    JSON.stringify([
+      {
+        id: "gm-101",
+        kind: "correction",
+        text: "支付回调签名验证已于 v2.4 改用 HMAC-SHA256 + X-Pay-Timestamp（5分钟防重放窗口），原文档 v2 中的 MD5 签名已废弃，切勿再使用 MD5",
+        helpful: 4,
+        harmful: 0,
+        pinned: true,
+        archived: false,
+        updated: now - 3600_000,
+        seq: 18,
+        source: "group-chat",
+      },
+      {
+        id: "gm-102",
+        kind: "pattern",
+        text: "灰度发布回滚操作步骤：先在网关将 canary 流量权重切回 0%，执行 helm rollback pay-api --wait，再核对错误率与回调积压队列",
+        helpful: 3,
+        harmful: 0,
+        pinned: false,
+        archived: false,
+        updated: daysAgo(2),
+        seq: 16,
+        source: "group-chat",
+      },
+      {
+        id: "gm-103",
+        kind: "decision",
+        text: "生产环境数据库 DDL 变更一律先在只读演练库核查执行计划，确认无全表锁后再走变更单灰度执行",
+        helpful: 2,
+        harmful: 0,
+        pinned: false,
+        archived: false,
+        updated: daysAgo(5),
+        seq: 14,
+        source: "group-chat",
+      },
+      {
+        id: "gm-104",
+        kind: "error",
+        text: "OAuth 刷新并发未加单飞锁会导致双端同时失效，修复方案已在网关层引入 per-client mutex",
+        helpful: 1,
+        harmful: 0,
+        pinned: false,
+        archived: false,
+        updated: daysAgo(45),
+        seq: 5,
+        source: "group-chat",
+      },
+    ]),
+  );
+
+  ins.run(
+    "global",
+    2,
+    "全局规则库",
+    now,
+    "seed",
+    JSON.stringify([
+      {
+        id: "gm-201",
+        kind: "rule",
+        text: "严禁在代码、日志或外脑索引卡中明文记录生产环境 API Key、Webhook Secret 或签名私钥",
+        helpful: 5,
+        harmful: 0,
+        pinned: true,
+        archived: false,
+        updated: daysAgo(1),
+        seq: 20,
+        source: "manual",
+      },
+    ]),
+  );
+
+  ins.run(
+    `group:${room2Id}`,
+    1,
+    "产品需求评审群",
+    now,
+    "seed",
+    JSON.stringify([
+      {
+        id: "gm-301",
+        kind: "correction",
+        text: "产品需求评审群专属内部结论：Q4 支付页面视觉改版延期一周发布",
+        helpful: 2,
+        harmful: 0,
+        pinned: false,
+        archived: false,
+        updated: now,
+        seq: 3,
+        source: "group-chat",
+      },
+    ]),
+  );
+
+  db.close();
+}
+
+seedMockGroupMemoryDb(path.join(groupMemDir, "memory.sqlite"));
+
+// Simulated CodexHost Group Shared Memory store (with pre-existing `group-memory` block for coexistence verification)
+function makeFakeGroupMemoryBlock(scope, body) {
+  const hash = createHash("sha256").update(scope + body).digest("hex");
+  return `<!-- group-memory:v1:2:${hash} -->\n${body}<!-- group-memory:end -->`;
+}
+
+const room1GroupMemBody = [
+  "### 群聊记忆（group-memory）",
+  "- [纠错] 支付回调签名验证已于 v2.4 改用 HMAC-SHA256 + X-Pay-Timestamp，禁止再使用 MD5",
+  "- [规则] 严禁明文记录生产私钥",
+  "",
+].join("\n");
+
+const mockSharedMemories = new Map([
+  [
+    room1Id,
+    {
+      version: 2,
+      maxBytes: 4096,
+      content: `本群用于核心后端架构评审与线上排障。\n\n${makeFakeGroupMemoryBlock(`group:${room1Id}`, room1GroupMemBody)}`,
+    },
+  ],
+  [
+    room2Id,
+    {
+      version: 1,
+      maxBytes: 4096,
+      content: "本群用于产品需求评审与排期同步。",
+    },
+  ],
+]);
+
 // Wire mock Host RPC context for backend
 const handlers = new Map();
 let storedSettings = { mcpEnabled: true, mcpPort: 39746, mcpToken: "", mirrorIndexMarkdown: true };
@@ -83,7 +290,7 @@ const disposeBackend = await activateBackend({
   },
 });
 
-// Seed initial sample docs & v1.1.0 features (Agent Context, [[wikilinks]], revisions, knowledge gaps) via real RPC
+// Seed initial sample docs & features via real RPC
 const ov0 = await handlers.get("overview.get")();
 const defaultKbId = ov0.kbs[0].id;
 await handlers.get("kb.update")({
@@ -113,12 +320,11 @@ const createdMd = await handlers.get("doc.create")({
   tags: ["oauth", "鉴权", "markdown", "接口规范"],
   notes: `接口鉴权与支付回调验签说明互补，详见 [[${createdPdf.document.shortId}]]。`,
 });
-// Create a second revision on PDF card linking back to the OAuth guide
 await handlers.get("doc.update")({
   docId: createdPdf.document.id,
   notes: `以 v2.3 为准，重点看 P7-P14 验签规则；令牌续期参见 [[${createdMd.document.shortId}]]。`,
 });
-// Seed an example open knowledge gap via hitTest
+// Seed an example open knowledge gap that has clues in `group-memory`
 await handlers.get("search.hitTest")({
   query: "灰度发布回滚操作步骤",
   roomId: room1Id,
@@ -219,6 +425,12 @@ const htmlShell = `<!doctype html>
 </body>
 </html>`;
 
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
 const server = createServer(async (req, res) => {
   const u = new URL(req.url || "/", `http://127.0.0.1:${port}`);
   if (u.pathname === "/" || u.pathname === "/index.html") {
@@ -226,11 +438,22 @@ const server = createServer(async (req, res) => {
     res.end(htmlShell);
     return;
   }
+  if (u.pathname === "/sample-info") {
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    res.end(
+      JSON.stringify({
+        sampleFolderDir,
+        samplePdfPath,
+        sampleMdPath,
+        room1Id,
+        room2Id,
+      }),
+    );
+    return;
+  }
   if (u.pathname === "/rpc" && req.method === "POST") {
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
     try {
-      const { method, params } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const { method, params } = await readJsonBody(req);
       const fn = handlers.get(method);
       if (!fn) throw new Error(`Unknown RPC method: ${method}`);
       const result = await fn(params);
@@ -239,6 +462,92 @@ const server = createServer(async (req, res) => {
     } catch (err) {
       res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    }
+    return;
+  }
+
+  // Mock CH Web Group Shared Memory HTTP bridge endpoints
+  if (u.pathname.startsWith("/api/codexhost/") && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const method = u.pathname.slice("/api/codexhost/".length);
+      const args = body?.payload?.args || {};
+      const groupId = String(args.groupId || "").trim().toLowerCase();
+      const mem = mockSharedMemories.get(groupId) || { version: 1, maxBytes: 4096, content: "" };
+
+      if (method === "groups/memory/read") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            result: {
+              ok: true,
+              value: {
+                groupId,
+                content: mem.content,
+                version: mem.version,
+                maxBytes: mem.maxBytes,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (method === "groups/get") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            result: {
+              ok: true,
+              value: {
+                groupId,
+                memoryVersion: mem.version,
+                memoryMaxBytes: mem.maxBytes,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (method === "groups/memory/update") {
+        if (
+          Number.isInteger(args.expectedVersion) &&
+          args.expectedVersion > 0 &&
+          args.expectedVersion !== mem.version
+        ) {
+          res.writeHead(409, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ result: { ok: false, error: "Version conflict" } }));
+          return;
+        }
+        const nextContent = String(args.content ?? "");
+        if (Buffer.byteLength(nextContent, "utf8") > mem.maxBytes) {
+          res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ result: { ok: false, error: "Memory exceeds limit" } }));
+          return;
+        }
+        mem.content = nextContent;
+        mem.version += 1;
+        mockSharedMemories.set(groupId, mem);
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            result: {
+              ok: true,
+              value: {
+                groupId,
+                content: mem.content,
+                version: mem.version,
+                maxBytes: mem.maxBytes,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ result: { ok: false, error: `Unknown group RPC: ${method}` } }));
+    } catch (err) {
+      res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ result: { ok: false, error: err instanceof Error ? err.message : String(err) } }));
     }
     return;
   }
@@ -261,8 +570,9 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "127.0.0.1", () => {
   console.log(`Preview server running at http://127.0.0.1:${port}/`);
-  console.log(`Sample PDF: ${samplePdfPath}`);
-  console.log(`Sample MD:  ${sampleMdPath}`);
+  console.log(`Sample Folder: ${sampleFolderDir}`);
+  console.log(`Sample PDF:    ${samplePdfPath}`);
+  console.log(`Sample MD:     ${sampleMdPath}`);
 });
 
 async function shutdown() {

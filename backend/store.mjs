@@ -9,6 +9,16 @@ import {
   slicePlainTextExcerpt,
   splitTextIntoSegments,
 } from "./chunker.mjs";
+import {
+  buildFolderMocPayload,
+  deriveFolderTags,
+  isSupportedKnowledgeExt,
+  materializeEntriesToDir,
+  MAX_ARCHIVE_UPLOAD_BYTES,
+  parseArchiveBuffer,
+  sanitizeRelativePath,
+  scanLocalDirectory,
+} from "./archive.mjs";
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const MAX_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2 MiB for plain-text preview/chunking
@@ -554,9 +564,27 @@ export class KnowledgeBaseStore {
         last_seen_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_search_gaps_status ON search_gaps(status, miss_count DESC, last_seen_at DESC);
+
+      CREATE TABLE IF NOT EXISTS folder_sources (
+        id TEXT PRIMARY KEY,
+        kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'local_dir',
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        moc_doc_id TEXT NOT NULL DEFAULT '',
+        include_code INTEGER NOT NULL DEFAULT 0,
+        auto_moc INTEGER NOT NULL DEFAULT 1,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        file_count INTEGER NOT NULL DEFAULT 0,
+        last_synced_at TEXT NOT NULL DEFAULT '',
+        last_sync_summary TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_folder_sources_kb ON folder_sources(kb_id);
     `);
 
-    // Smooth additive schema migrations for existing v1.0.0 databases
+    // Smooth additive schema migrations for existing v1.0.0 / v1.1.0 databases
     this.#ensureColumn("knowledge_bases", "agent_context", "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn("knowledge_bases", "keyword_weight", "REAL NOT NULL DEFAULT 0.45");
     this.#ensureColumn("knowledge_bases", "default_min_score", "REAL NOT NULL DEFAULT 0.05");
@@ -565,6 +593,8 @@ export class KnowledgeBaseStore {
     this.#ensureColumn("documents", "last_hit_at", "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn("documents", "links_json", "TEXT NOT NULL DEFAULT '[]'");
     this.#ensureColumn("documents", "last_feedback_note", "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn("documents", "folder_source_id", "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn("documents", "rel_path", "TEXT NOT NULL DEFAULT ''");
   }
 
   #ensureColumn(table, column, definition) {
@@ -1041,6 +1071,8 @@ export class KnowledgeBaseStore {
       helpfulCount: Number(row.helpful_count || 0),
       outdatedCount: Number(row.outdated_count || 0),
       lastFeedbackNote: row.last_feedback_note || "",
+      folderSourceId: row.folder_source_id || "",
+      relPath: row.rel_path || "",
       segmentCount: Number(segStats?.seg_count || 0),
       embeddedSegmentCount: Number(segStats?.emb_count || 0),
       createdBy: row.created_by || "human",
@@ -1446,6 +1478,8 @@ export class KnowledgeBaseStore {
     const enabled = input.enabled === false ? 0 : 1;
     const parseMode = input.parseMode === "parsed_chunks" ? "parsed_chunks" : "index_only";
     const createdBy = String(input.createdBy ?? "human").trim().slice(0, 64) || "human";
+    const folderSourceId = String(input.folderSourceId ?? "").trim().slice(0, 80);
+    const relPath = String(input.relPath ?? "").trim().slice(0, 400);
 
     const id = randomUUID();
     const shortId = `doc-${id.slice(0, 6)}`;
@@ -1458,8 +1492,8 @@ export class KnowledgeBaseStore {
           `INSERT INTO documents
            (id, short_id, kb_id, title, source_type, file_path, vault_rel_path, ext, mime,
             file_size, file_mtime_ms, parse_mode, summary, outline_json, tags_json, links_json, notes,
-            enabled, status, version, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'index_only', 1, ?, ?, ?)`,
+            enabled, status, version, folder_source_id, rel_path, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'index_only', 1, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1480,6 +1514,8 @@ export class KnowledgeBaseStore {
           JSON.stringify(links),
           notes,
           enabled,
+          folderSourceId,
+          relPath,
           createdBy,
           now,
           now,
@@ -2531,5 +2567,650 @@ export class KnowledgeBaseStore {
     if (!existing) throw new Error("Model profile not found");
     this.db.prepare("DELETE FROM model_profiles WHERE id = ?").run(id);
     return { deleted: existing };
+  }
+
+  // -------------------- Folder Sources & Archive Bulk Import --------------------
+
+  #mapFolderSourceRow(row) {
+    if (!row) return null;
+    let tags = [];
+    try {
+      tags = JSON.parse(row.tags_json || "[]");
+    } catch {
+      tags = [];
+    }
+    const docCountRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM documents WHERE folder_source_id = ? AND id != ?",
+      )
+      .get(row.id, row.moc_doc_id || "");
+    const mocDoc = row.moc_doc_id ? this.getDocument(row.moc_doc_id) : null;
+    return {
+      id: row.id,
+      kbId: row.kb_id,
+      kind: row.kind || "local_dir",
+      name: row.name,
+      rootPath: row.root_path,
+      mocDocId: row.moc_doc_id || "",
+      mocShortId: mocDoc?.shortId || "",
+      includeCode: row.include_code === 1,
+      autoMoc: row.auto_moc === 1,
+      tags,
+      fileCount: Number(docCountRow?.cnt ?? row.file_count ?? 0),
+      lastSyncedAt: row.last_synced_at || "",
+      lastSyncSummary: row.last_sync_summary || "",
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listFolderSources(kbIdOrSlug = null) {
+    if (kbIdOrSlug) {
+      const kb = this.getKnowledgeBase(kbIdOrSlug);
+      if (!kb) return [];
+      return this.db
+        .prepare("SELECT * FROM folder_sources WHERE kb_id = ? ORDER BY updated_at DESC")
+        .all(kb.id)
+        .map((r) => this.#mapFolderSourceRow(r));
+    }
+    return this.db
+      .prepare("SELECT * FROM folder_sources ORDER BY updated_at DESC")
+      .all()
+      .map((r) => this.#mapFolderSourceRow(r));
+  }
+
+  getFolderSource(sourceId) {
+    if (!sourceId) return null;
+    const row = this.db
+      .prepare("SELECT * FROM folder_sources WHERE id = ? LIMIT 1")
+      .get(String(sourceId).trim());
+    return this.#mapFolderSourceRow(row);
+  }
+
+  listDocumentsByFolderSource(sourceId, { excludeMoc = true } = {}) {
+    const src = this.getFolderSource(sourceId);
+    if (!src) return [];
+    const rows = excludeMoc && src.mocDocId
+      ? this.db
+          .prepare(
+            "SELECT * FROM documents WHERE folder_source_id = ? AND id != ? ORDER BY rel_path ASC, title ASC",
+          )
+          .all(src.id, src.mocDocId)
+      : this.db
+          .prepare("SELECT * FROM documents WHERE folder_source_id = ? ORDER BY rel_path ASC, title ASC")
+          .all(src.id);
+    return rows.map((r) => this.#mapDocRow(r));
+  }
+
+  async deleteFolderSource(sourceId, { deleteDocs = false } = {}) {
+    const src = this.getFolderSource(sourceId);
+    if (!src) throw new Error("Folder source not found");
+    let removedDocCount = 0;
+    if (deleteDocs) {
+      const docs = this.listDocumentsByFolderSource(src.id, { excludeMoc: false });
+      for (const d of docs) {
+        await this.deleteDocumentIndex(d.id).catch(() => {});
+        removedDocCount += 1;
+      }
+      if (src.kind !== "local_dir" && src.rootPath && src.rootPath.startsWith(this.vaultDir + path.sep)) {
+        await rm(src.rootPath, { recursive: true, force: true }).catch(() => {});
+      }
+    } else {
+      this.db
+        .prepare("UPDATE documents SET folder_source_id = '' WHERE folder_source_id = ?")
+        .run(src.id);
+    }
+    this.db.prepare("DELETE FROM folder_sources WHERE id = ?").run(src.id);
+    return { deleted: src, removedDocCount };
+  }
+
+  async previewLocalFolder({ dirPath, includeCode = false, maxFiles = 500 } = {}) {
+    const expanded = expandHomePath(dirPath);
+    if (!expanded) throw new Error("Directory path is required");
+    const scanned = await scanLocalDirectory(expanded, { includeCode, maxFiles });
+    return {
+      ...scanned,
+      files: scanned.files.map((f) => ({
+        relPath: f.relPath,
+        fileName: f.fileName,
+        ext: f.ext,
+        size: f.size,
+        mtimeMs: f.mtimeMs,
+        isPlainText: isPlainTextExtension(f.ext),
+      })),
+    };
+  }
+
+  async #upsertFolderMocCard({ source, kbId, actor = "human" }) {
+    if (!source.autoMoc) return source.mocDocId || "";
+    const childDocs = this.listDocumentsByFolderSource(source.id, { excludeMoc: true }).filter(
+      (d) => d.status !== "missing",
+    );
+    const mocPayload = buildFolderMocPayload({
+      sourceName: source.name,
+      kind: source.kind,
+      rootPath: source.rootPath,
+      docs: childDocs,
+      extraTags: source.tags,
+    });
+    const existingMoc = source.mocDocId ? this.getDocument(source.mocDocId) : null;
+    if (existingMoc) {
+      const updated = await this.updateDocumentIndex(existingMoc.id, {
+        title: mocPayload.title,
+        summary: mocPayload.summary,
+        outline: mocPayload.outline,
+        problems: mocPayload.problems,
+        tags: mocPayload.tags,
+        notes: mocPayload.notes,
+        filePath: mocPayload.filePath,
+        actor,
+        revisionNote: `Synced folder MOC (${childDocs.length} files)`,
+      });
+      return updated.id;
+    }
+    const created = await this.createDocumentIndex({
+      kbId,
+      ...mocPayload,
+      folderSourceId: source.id,
+      relPath: "",
+      createdBy: actor,
+      autoExtractOutline: false,
+    });
+    this.db
+      .prepare("UPDATE folder_sources SET moc_doc_id = ?, updated_at = ? WHERE id = ?")
+      .run(created.id, new Date().toISOString(), source.id);
+    return created.id;
+  }
+
+  /**
+   * Mounts or incrementally syncs a local directory into a knowledge base without copying source files.
+   */
+  async importLocalFolder({
+    kbId,
+    dirPath,
+    name = "",
+    includeCode = false,
+    autoMoc = true,
+    tags = [],
+    selectedRelPaths = null,
+    existingSourceId = "",
+    actor = "human",
+  } = {}) {
+    const kb = this.getKnowledgeBase(kbId);
+    if (!kb) throw new Error("Knowledge base not found");
+    const expanded = expandHomePath(dirPath);
+    if (!expanded) throw new Error("Directory path is required");
+    const rootAbs = path.resolve(expanded);
+    const scanned = await scanLocalDirectory(rootAbs, { includeCode });
+
+    const normTags = normalizeStringArray(tags, { maxItems: 12, maxLen: 40 });
+    const existingRow = existingSourceId
+      ? this.db.prepare("SELECT * FROM folder_sources WHERE id = ?").get(existingSourceId)
+      : this.db
+          .prepare("SELECT * FROM folder_sources WHERE kb_id = ? AND kind = 'local_dir' AND root_path = ?")
+          .get(kb.id, rootAbs);
+
+    const now = new Date().toISOString();
+    const sourceId = existingRow ? existingRow.id : randomUUID();
+    const sourceName =
+      String(name || "").trim().slice(0, 120) ||
+      existingRow?.name ||
+      scanned.folderName ||
+      "Folder";
+
+    if (!existingRow) {
+      this.db
+        .prepare(
+          `INSERT INTO folder_sources
+           (id, kb_id, kind, name, root_path, moc_doc_id, include_code, auto_moc, tags_json, file_count, last_synced_at, last_sync_summary, created_at, updated_at)
+           VALUES (?, ?, 'local_dir', ?, ?, '', ?, ?, ?, 0, ?, '', ?, ?)`,
+        )
+        .run(
+          sourceId,
+          kb.id,
+          sourceName,
+          rootAbs,
+          includeCode ? 1 : 0,
+          autoMoc ? 1 : 0,
+          JSON.stringify(normTags),
+          now,
+          now,
+          now,
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE folder_sources
+           SET name = ?, include_code = ?, auto_moc = ?, tags_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          sourceName,
+          includeCode ? 1 : 0,
+          autoMoc ? 1 : 0,
+          JSON.stringify(normTags.length ? normTags : JSON.parse(existingRow.tags_json || "[]")),
+          now,
+          sourceId,
+        );
+    }
+
+    const selectedSet = Array.isArray(selectedRelPaths) && selectedRelPaths.length > 0
+      ? new Set(selectedRelPaths.map((p) => String(p)))
+      : null;
+    const targetFiles = selectedSet
+      ? scanned.files.filter((f) => selectedSet.has(f.relPath))
+      : scanned.files;
+
+    const existingDocs = this.listDocumentsByFolderSource(sourceId, { excludeMoc: true });
+    const byRel = new Map(existingDocs.map((d) => [d.relPath || path.relative(rootAbs, d.filePath), d]));
+    const byAbsPath = new Map(
+      this.listDocuments(kb.id, { includeDisabled: true })
+        .filter((d) => d.filePath)
+        .map((d) => [d.filePath, d]),
+    );
+    const effectiveTags = normTags.length ? normTags : JSON.parse(existingRow?.tags_json || "[]");
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    let missingCount = 0;
+    const createdDocIds = [];
+    const seenRel = new Set();
+
+    for (const f of targetFiles) {
+      seenRel.add(f.relPath);
+      const existingDoc = byRel.get(f.relPath) || byAbsPath.get(f.filePath);
+      if (existingDoc) {
+        const mtimeChanged = Math.abs((existingDoc.fileMtimeMs || 0) - f.mtimeMs) > 2000;
+        const sizeChanged = (existingDoc.fileSize || 0) !== f.size;
+        const needsLink = existingDoc.folderSourceId !== sourceId || existingDoc.relPath !== f.relPath;
+        if (needsLink) {
+          this.db
+            .prepare("UPDATE documents SET folder_source_id = ?, rel_path = ? WHERE id = ?")
+            .run(sourceId, f.relPath, existingDoc.id);
+        }
+        if (mtimeChanged || sizeChanged || existingDoc.status === "missing" || existingDoc.status === "stale") {
+          const patch = {
+            refreshFileStat: true,
+            status: existingDoc.embeddedSegmentCount > 0 ? "embedded" : "index_only",
+            actor,
+            revisionNote: `Folder sync refreshed ${f.relPath}`,
+          };
+          if (isPlainTextExtension(f.ext) && f.size <= MAX_TEXT_READ_BYTES) {
+            try {
+              const inspected = await this.inspectLocalPath(f.filePath, { extractOutline: true });
+              if (inspected.outline?.length) patch.outline = inspected.outline;
+              if (!existingDoc.summary && inspected.summaryHint) patch.summary = inspected.summaryHint;
+            } catch {
+              // ignore outline refresh error
+            }
+          }
+          await this.updateDocumentIndex(existingDoc.id, patch);
+          updatedCount += 1;
+        } else {
+          skippedCount += 1;
+        }
+        continue;
+      }
+
+      const fileTags = deriveFolderTags(f.relPath, effectiveTags, f.ext);
+      const isText = isPlainTextExtension(f.ext);
+      const defaultSummary = isText
+        ? ""
+        : `来自目录「${sourceName}」的 ${f.ext.replace(/^\./u, "").toUpperCase()} 原件（${f.relPath}），零解析索引，群聊 Agent 可按 filePath 直接查阅。`;
+      const doc = await this.createDocumentIndex({
+        kbId: kb.id,
+        sourceType: "file_ref",
+        filePath: f.filePath,
+        summary: defaultSummary,
+        tags: fileTags,
+        folderSourceId: sourceId,
+        relPath: f.relPath,
+        createdBy: actor,
+        autoExtractOutline: true,
+      });
+      createdDocIds.push(doc.id);
+      createdCount += 1;
+    }
+
+    // Mark vanished files as missing (only when scanning entire folder without partial selection)
+    if (!selectedSet) {
+      for (const d of existingDocs) {
+        const key = d.relPath || path.relative(rootAbs, d.filePath);
+        if (!seenRel.has(key) && d.status !== "missing") {
+          await this.updateDocumentIndex(d.id, {
+            status: "missing",
+            saveRevision: false,
+            actor,
+          });
+          missingCount += 1;
+        }
+      }
+    }
+
+    const summaryText = `+${createdCount} 新增 · ${updatedCount} 更新 · ${skippedCount} 未变更${missingCount ? ` · ${missingCount} 缺失` : ""}`;
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE folder_sources SET file_count = ?, last_synced_at = ?, last_sync_summary = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(targetFiles.length, updatedAt, summaryText, updatedAt, sourceId);
+
+    const freshSource = this.getFolderSource(sourceId);
+    const mocDocId = await this.#upsertFolderMocCard({ source: freshSource, kbId: kb.id, actor });
+    const finalSource = this.getFolderSource(sourceId);
+    const pdfPaths = targetFiles.filter((f) => f.ext === ".pdf").map((f) => f.filePath);
+
+    return {
+      source: finalSource,
+      mocDocId,
+      createdCount,
+      updatedCount,
+      skippedCount,
+      missingCount,
+      ignoredCount: scanned.ignoredCount,
+      createdDocIds,
+      pdfPaths,
+      summary: summaryText,
+    };
+  }
+
+  async syncFolderSource(sourceId, { actor = "human" } = {}) {
+    const src = this.getFolderSource(sourceId);
+    if (!src) throw new Error("Folder source not found");
+    if (src.kind !== "local_dir") {
+      throw new Error("Only mounted local folders support incremental sync");
+    }
+    return await this.importLocalFolder({
+      kbId: src.kbId,
+      dirPath: src.rootPath,
+      name: src.name,
+      includeCode: src.includeCode,
+      autoMoc: src.autoMoc,
+      tags: src.tags,
+      existingSourceId: src.id,
+      actor,
+    });
+  }
+
+  previewArchiveUpload({ fileName, base64Data, includeCode = false } = {}) {
+    if (!base64Data || typeof base64Data !== "string") {
+      throw new Error("Archive base64Data is required");
+    }
+    const cleaned = base64Data.includes(",") ? base64Data.slice(base64Data.indexOf(",") + 1) : base64Data;
+    const buf = Buffer.from(cleaned, "base64");
+    if (buf.byteLength > MAX_ARCHIVE_UPLOAD_BYTES) {
+      throw new Error(
+        `Archive exceeds upload limit (${Math.round(MAX_ARCHIVE_UPLOAD_BYTES / 1024 / 1024)} MiB)`,
+      );
+    }
+    const parsed = parseArchiveBuffer(buf, fileName || "archive.zip", {
+      includeCode,
+      extractData: false,
+    });
+    const baseLabel = (fileName || "archive")
+      .replace(/\.(?:tar\.gz|tgz|zip|tar)$/iu, "")
+      .trim();
+    return {
+      format: parsed.format,
+      suggestedName: parsed.commonRoot || baseLabel || "Imported Archive",
+      fileCount: parsed.fileCount,
+      totalBytes: parsed.totalBytes,
+      extCounts: parsed.extCounts,
+      ignoredCount: parsed.ignoredCount,
+      unsupportedCount: parsed.unsupportedCount,
+      files: parsed.entries.map((e) => ({
+        relPath: e.relPath,
+        fileName: e.fileName,
+        ext: e.ext,
+        size: e.size,
+        isPlainText: isPlainTextExtension(e.ext),
+      })),
+    };
+  }
+
+  async #indexMaterializedVaultFiles({
+    kb,
+    kind,
+    sourceName,
+    destDir,
+    writtenFiles,
+    includeCode,
+    autoMoc,
+    tags,
+    actor,
+    ignoredCount = 0,
+  }) {
+    const now = new Date().toISOString();
+    const sourceId = randomUUID();
+    const normTags = normalizeStringArray(tags, { maxItems: 12, maxLen: 40 });
+    this.db
+      .prepare(
+        `INSERT INTO folder_sources
+         (id, kb_id, kind, name, root_path, moc_doc_id, include_code, auto_moc, tags_json, file_count, last_synced_at, last_sync_summary, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '', ?, ?)`,
+      )
+      .run(
+        sourceId,
+        kb.id,
+        kind,
+        sourceName,
+        destDir,
+        includeCode ? 1 : 0,
+        autoMoc ? 1 : 0,
+        JSON.stringify(normTags),
+        writtenFiles.length,
+        now,
+        now,
+        now,
+      );
+
+    const createdDocIds = [];
+    const pdfPaths = [];
+    for (const f of writtenFiles) {
+      const vaultRelPath = path.relative(this.vaultDir, f.filePath);
+      const fileTags = deriveFolderTags(f.relPath, normTags, f.ext);
+      const isText = isPlainTextExtension(f.ext);
+      let autoOutline;
+      let autoTitle = "";
+      let autoSummary = "";
+      if (isText && f.size <= MAX_TEXT_READ_BYTES) {
+        try {
+          const text = await readFile(f.filePath, "utf8");
+          const extracted = extractMarkdownOutline(text);
+          autoTitle = extracted.titleHint || "";
+          autoSummary = extracted.summaryHint || "";
+          autoOutline = extracted.outline;
+        } catch {
+          // ignore
+        }
+      }
+      const fallbackSummary = isText
+        ? autoSummary
+        : `来自${kind === "archive" ? "压缩包" : "上传文件夹"}「${sourceName}」的 ${f.ext.replace(/^\./u, "").toUpperCase()} 原件（${f.relPath}），已落盘托管并零解析建索引，Agent 可直接读取原件路径。`;
+
+      const doc = await this.createDocumentIndex({
+        kbId: kb.id,
+        sourceType: "vault_file",
+        filePath: f.filePath,
+        vaultRelPath,
+        ext: f.ext,
+        title: autoTitle || path.basename(f.fileName, f.ext) || f.fileName,
+        summary: fallbackSummary,
+        outline: autoOutline,
+        tags: fileTags,
+        folderSourceId: sourceId,
+        relPath: f.relPath,
+        createdBy: actor,
+        autoExtractOutline: false,
+      });
+      createdDocIds.push(doc.id);
+      if (f.ext === ".pdf") pdfPaths.push(f.filePath);
+    }
+
+    const summaryText = `已导入 ${createdDocIds.length} 份文件${ignoredCount ? `（跳过 ${ignoredCount} 个忽略项）` : ""}`;
+    this.db
+      .prepare("UPDATE folder_sources SET file_count = ?, last_sync_summary = ?, updated_at = ? WHERE id = ?")
+      .run(createdDocIds.length, summaryText, new Date().toISOString(), sourceId);
+
+    const freshSource = this.getFolderSource(sourceId);
+    const mocDocId = await this.#upsertFolderMocCard({ source: freshSource, kbId: kb.id, actor });
+    return {
+      source: this.getFolderSource(sourceId),
+      mocDocId,
+      createdCount: createdDocIds.length,
+      ignoredCount,
+      createdDocIds,
+      pdfPaths,
+      summary: summaryText,
+    };
+  }
+
+  /**
+   * Unpacks a .zip / .tar.gz / .tgz / .tar archive safely into vault and indexes all selected files immediately.
+   */
+  async importArchiveUpload({
+    kbId,
+    fileName = "archive.zip",
+    base64Data,
+    name = "",
+    includeCode = false,
+    autoMoc = true,
+    tags = [],
+    selectedRelPaths = null,
+    actor = "human",
+  } = {}) {
+    const kb = this.getKnowledgeBase(kbId);
+    if (!kb) throw new Error("Knowledge base not found");
+    if (!base64Data || typeof base64Data !== "string") {
+      throw new Error("Archive base64Data is required");
+    }
+    const cleaned = base64Data.includes(",") ? base64Data.slice(base64Data.indexOf(",") + 1) : base64Data;
+    const buf = Buffer.from(cleaned, "base64");
+    if (buf.byteLength > MAX_ARCHIVE_UPLOAD_BYTES) {
+      throw new Error(
+        `Archive exceeds upload limit (${Math.round(MAX_ARCHIVE_UPLOAD_BYTES / 1024 / 1024)} MiB)`,
+      );
+    }
+
+    const parsed = parseArchiveBuffer(buf, fileName, { includeCode, extractData: true });
+    const selectedSet = Array.isArray(selectedRelPaths) && selectedRelPaths.length > 0
+      ? new Set(selectedRelPaths.map((p) => String(p)))
+      : null;
+    const chosen = selectedSet
+      ? parsed.entries.filter((e) => selectedSet.has(e.relPath))
+      : parsed.entries;
+    if (!chosen.length) {
+      throw new Error("No supported files found in archive");
+    }
+
+    const baseLabel = fileName.replace(/\.(?:tar\.gz|tgz|zip|tar)$/iu, "").trim();
+    const sourceName =
+      String(name || "").trim().slice(0, 120) ||
+      parsed.commonRoot ||
+      baseLabel ||
+      "Archive";
+    const archiveSlug = `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-${slugify(sourceName, "archive")}`;
+    const destDir = path.join(this.vaultDir, kb.slug, "archives", archiveSlug);
+    const writtenFiles = await materializeEntriesToDir(chosen, destDir);
+
+    return await this.#indexMaterializedVaultFiles({
+      kb,
+      kind: "archive",
+      sourceName,
+      destDir,
+      writtenFiles,
+      includeCode,
+      autoMoc,
+      tags,
+      actor,
+      ignoredCount: parsed.ignoredCount,
+    });
+  }
+
+  /**
+   * Accepts files picked via browser `<input webkitdirectory>` or drag-and-drop directory traversal,
+   * materializes them into the managed vault preserving hierarchy, and indexes all files immediately.
+   */
+  async importUploadedFolderBundle({
+    kbId,
+    folderName = "Uploaded Folder",
+    files = [],
+    includeCode = false,
+    autoMoc = true,
+    tags = [],
+    actor = "human",
+  } = {}) {
+    const kb = this.getKnowledgeBase(kbId);
+    if (!kb) throw new Error("Knowledge base not found");
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new Error("No files provided in folder bundle");
+    }
+
+    const normalized = [];
+    let ignoredCount = 0;
+    let totalBytes = 0;
+
+    for (const f of files) {
+      const safeRel = sanitizeRelativePath(f?.relPath || f?.fileName || "");
+      if (!safeRel) {
+        ignoredCount += 1;
+        continue;
+      }
+      const ext = path.extname(safeRel).toLowerCase();
+      if (!isSupportedKnowledgeExt(ext, { includeCode })) {
+        ignoredCount += 1;
+        continue;
+      }
+      let data;
+      if (typeof f.base64Data === "string" && f.base64Data.length > 0) {
+        const cleaned = f.base64Data.includes(",") ? f.base64Data.slice(f.base64Data.indexOf(",") + 1) : f.base64Data;
+        data = Buffer.from(cleaned, "base64");
+      } else if (typeof f.textContent === "string") {
+        data = Buffer.from(f.textContent, "utf8");
+      } else {
+        ignoredCount += 1;
+        continue;
+      }
+      totalBytes += data.byteLength;
+      if (totalBytes > MAX_ARCHIVE_UPLOAD_BYTES * 2) {
+        throw new Error("Uploaded folder exceeds total size limit (128 MiB)");
+      }
+      normalized.push({ relPath: safeRel, data });
+    }
+
+    if (!normalized.length) {
+      throw new Error("No supported knowledge files found in the selected folder");
+    }
+
+    // Strip wrapping root folder if all files share one
+    let detectedRoot = "";
+    if (normalized.every((e) => e.relPath.includes("/"))) {
+      const firstRoot = normalized[0].relPath.split("/")[0];
+      if (firstRoot && normalized.every((e) => e.relPath.startsWith(`${firstRoot}/`))) {
+        detectedRoot = firstRoot;
+      }
+    }
+    const entries = detectedRoot
+      ? normalized.map((e) => ({ ...e, relPath: e.relPath.slice(detectedRoot.length + 1) }))
+      : normalized;
+
+    const sourceName = String(folderName || "").trim().slice(0, 120) || detectedRoot || "Folder";
+    const bundleSlug = `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-${slugify(sourceName, "folder")}`;
+    const destDir = path.join(this.vaultDir, kb.slug, "bundles", bundleSlug);
+    const writtenFiles = await materializeEntriesToDir(entries, destDir);
+
+    return await this.#indexMaterializedVaultFiles({
+      kb,
+      kind: "uploaded_bundle",
+      sourceName,
+      destDir,
+      writtenFiles,
+      includeCode,
+      autoMoc,
+      tags,
+      actor,
+      ignoredCount,
+    });
   }
 }

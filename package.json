@@ -1,10 +1,10 @@
 {
   "name": "codexhost-group-knowledge-base",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "license": "LGPL-3.0-only",
   "type": "module",
-  "description": "Index-first External Brain Knowledge Base extension with local MCP server, optional vector/rerank retrieval, and CodexHost session-assisted indexing.",
+  "description": "Index-first External Brain Knowledge Base extension with folder/archive bulk import, Group Memory three-tier collaboration, local MCP server, optional vector/rerank retrieval, and CodexHost session-assisted indexing.",
   "scripts": {
     "icon": "node scripts/generate-icon.mjs",
     "pack": "node scripts/pack.mjs",

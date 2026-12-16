@@ -2,6 +2,13 @@ import { watch } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { MCP_TOOL_DEFINITIONS, McpKnowledgeServer } from "./mcp-server.mjs";
+import {
+  buildKbNavigationCardBody,
+  formatDocAsGroupMemoryLine,
+  GroupMemoryBridge,
+  MEMORY_KIND_LABELS,
+  projectKbNavCard,
+} from "./group-memory-bridge.mjs";
 import { MODEL_PROVIDER_PRESETS, testModelProfile } from "./models.mjs";
 import {
   embedDocument,
@@ -64,7 +71,8 @@ function publicSettings(s) {
 export async function activate(ctx) {
   const hostDataDir = resolveHostDataDir(ctx.dataDir);
   const store = new KnowledgeBaseStore(ctx.dataDir);
-  const mcp = new McpKnowledgeServer({ store, hostDataDir });
+  const groupMemoryBridge = new GroupMemoryBridge({ hostDataDir });
+  const mcp = new McpKnowledgeServer({ store, hostDataDir, groupMemoryBridge });
   const assist = new SessionAssistManager({ dataDir: ctx.dataDir, codexHostDataDir: hostDataDir });
 
   const stdioBridgePath = path.join(ctx.dataDir, "mcp-stdio-bridge.mjs");
@@ -260,17 +268,26 @@ export async function activate(ctx) {
 
     const totalDocs = kbs.reduce((acc, k) => acc + (k.stats?.docCount || 0), 0);
     const totalEmbedded = kbs.reduce((acc, k) => acc + (k.stats?.embeddedCount || 0), 0);
-    const openGaps = store.listSearchGaps({ status: "open", limit: 30 });
+    const memoryBridge = groupMemoryBridge.getStatus();
+    const folderSources = store.listFolderSources();
+    const openGaps = store.listSearchGaps({ status: "open", limit: 30 }).map((g) => ({
+      ...g,
+      memoryClues: memoryBridge.available
+        ? groupMemoryBridge.findCluesForGap({ query: g.query, roomId: g.roomId || "", limit: 3 })
+        : [],
+    }));
 
     return toJsonSafe({
       mode: defaultEmbedding ? "hybrid" : "index_only",
       defaultEmbedding,
       defaultRerank,
       kbs,
+      folderSources,
       rooms,
       models,
       modelPresets: MODEL_PROVIDER_PRESETS,
       assist: assistInfo,
+      memoryBridge,
       mcp: mcp.getStatus(),
       settings: publicSettings(settings),
       openGaps,
@@ -283,6 +300,7 @@ export async function activate(ctx) {
       },
       summary: {
         kbCount: kbs.length,
+        folderSourceCount: folderSources.length,
         roomCount: rooms.length,
         docCount: totalDocs,
         embeddedCount: totalEmbedded,
@@ -311,7 +329,13 @@ export async function activate(ctx) {
     const allKbs = store.listKnowledgeBases();
     const mountedKbs = roomId ? store.getEffectiveKnowledgeBasesForRoom(roomId) : allKbs;
     const defaultEmbedding = store.getDefaultModelProfile("embedding");
-    const openGaps = store.listSearchGaps({ status: "open", roomId: roomId || null, limit: 8 });
+    const memoryBridge = groupMemoryBridge.getStatus();
+    const openGaps = store.listSearchGaps({ status: "open", roomId: roomId || null, limit: 8 }).map((g) => ({
+      ...g,
+      memoryClues: memoryBridge.available
+        ? groupMemoryBridge.findCluesForGap({ query: g.query, roomId: roomId || g.roomId || "", limit: 2 })
+        : [],
+    }));
     return toJsonSafe({
       room,
       roomId,
@@ -322,6 +346,7 @@ export async function activate(ctx) {
       mountedKbs,
       mountedKbIds: mountedKbs.map((k) => k.id),
       openGaps,
+      memoryBridge,
       mcp: mcp.getStatus(),
       settings: publicSettings(settings),
       stdioBridgePath,
@@ -609,10 +634,294 @@ export async function activate(ctx) {
       intent: p.intent || "",
       recordGaps: p.recordGaps === true,
       trackHits: false,
+      groupMemoryBridge,
+      includeGroupMemory: p.includeGroupMemory !== false,
     });
     return toJsonSafe({
       ...result,
       mcpPreviewText: formatSearchHitsMarkdown(result),
+    });
+  });
+
+  // Folder Sources & Archive Bulk Import
+  registerHandler("folder.list", async (params) => {
+    const p = params || {};
+    return toJsonSafe({ folderSources: store.listFolderSources(p.kbId || p.kbSlug || null) });
+  });
+  registerHandler("folder.previewLocal", async (params) => {
+    const p = params || {};
+    return toJsonSafe(
+      await store.previewLocalFolder({
+        dirPath: p.dirPath || p.path || "",
+        includeCode: p.includeCode === true,
+        maxFiles: p.maxFiles || 500,
+      }),
+    );
+  });
+  registerHandler("folder.importLocal", async (params) => {
+    const p = params || {};
+    const result = await store.importLocalFolder({
+      kbId: p.kbId || p.kbSlug,
+      dirPath: p.dirPath || p.path || "",
+      name: p.name || "",
+      includeCode: p.includeCode === true,
+      autoMoc: p.autoMoc !== false,
+      tags: p.tags || [],
+      selectedRelPaths: p.selectedRelPaths || null,
+      existingSourceId: p.existingSourceId || "",
+      actor: p.actor || "human",
+    });
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      for (const docId of result.createdDocIds || []) {
+        await embedDocument(store, docId).catch(() => {});
+      }
+    }
+    return toJsonSafe(result);
+  });
+  registerHandler("folder.sync", async (params) => {
+    const p = params || {};
+    const result = await store.syncFolderSource(p.sourceId || p.id, { actor: p.actor || "human" });
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      for (const docId of result.createdDocIds || []) {
+        await embedDocument(store, docId).catch(() => {});
+      }
+    }
+    return toJsonSafe(result);
+  });
+  registerHandler("folder.delete", async (params) => {
+    const p = params || {};
+    return toJsonSafe(
+      await store.deleteFolderSource(p.sourceId || p.id, { deleteDocs: p.deleteDocs === true }),
+    );
+  });
+  registerHandler("archive.preview", async (params) => {
+    const p = params || {};
+    return toJsonSafe(
+      store.previewArchiveUpload({
+        fileName: p.fileName || "archive.zip",
+        base64Data: p.base64Data || "",
+        includeCode: p.includeCode === true,
+      }),
+    );
+  });
+  registerHandler("archive.import", async (params) => {
+    const p = params || {};
+    const result = await store.importArchiveUpload({
+      kbId: p.kbId || p.kbSlug,
+      fileName: p.fileName || "archive.zip",
+      base64Data: p.base64Data || "",
+      name: p.name || "",
+      includeCode: p.includeCode === true,
+      autoMoc: p.autoMoc !== false,
+      tags: p.tags || [],
+      selectedRelPaths: p.selectedRelPaths || null,
+      actor: p.actor || "human",
+    });
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      for (const docId of result.createdDocIds || []) {
+        await embedDocument(store, docId).catch(() => {});
+      }
+    }
+    return toJsonSafe(result);
+  });
+  registerHandler("folder.importBundle", async (params) => {
+    const p = params || {};
+    const result = await store.importUploadedFolderBundle({
+      kbId: p.kbId || p.kbSlug,
+      folderName: p.folderName || p.name || "Folder",
+      files: Array.isArray(p.files) ? p.files : [],
+      includeCode: p.includeCode === true,
+      autoMoc: p.autoMoc !== false,
+      tags: p.tags || [],
+      actor: p.actor || "human",
+    });
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      for (const docId of result.createdDocIds || []) {
+        await embedDocument(store, docId).catch(() => {});
+      }
+    }
+    return toJsonSafe(result);
+  });
+
+  // Group Memory Collaboration Bridge (Read-only `group-memory` + Conflict-Free Shared Memory Nav Card)
+  registerHandler("memory.status", async () =>
+    toJsonSafe({
+      status: groupMemoryBridge.getStatus(),
+      libraries: groupMemoryBridge.listLibraries(),
+    }),
+  );
+  registerHandler("memory.list", async (params) => {
+    const p = params || {};
+    return toJsonSafe({
+      status: groupMemoryBridge.getStatus(),
+      libraries: groupMemoryBridge.listLibraries(),
+      entries: groupMemoryBridge.listEntries({
+        scope: p.scope || "",
+        roomId: p.roomId || "",
+        kind: p.kind || "",
+        query: p.query || "",
+        onlyCandidates: p.onlyCandidates === true,
+        limit: p.limit || 100,
+      }),
+    });
+  });
+  registerHandler("memory.search", async (params) => {
+    const p = params || {};
+    return toJsonSafe({
+      hits: groupMemoryBridge.searchMemories({
+        query: p.query || "",
+        roomId: p.roomId || "",
+        includeGlobal: p.includeGlobal !== false,
+        includeProjects: p.includeProjects !== false,
+        topK: p.topK || 6,
+      }),
+    });
+  });
+  registerHandler("memory.promote", async (params) => {
+    const p = params || {};
+    const kb = store.getKnowledgeBase(p.kbId || p.kbSlug) || store.listKnowledgeBases()[0];
+    if (!kb) throw new Error("Target knowledge base not found");
+    const entries = Array.isArray(p.entries) ? p.entries.filter((e) => e && String(e.text || "").trim()) : [];
+    if (!entries.length) throw new Error("Select at least one group memory entry to promote");
+
+    const zhLabels = MEMORY_KIND_LABELS["zh-CN"];
+    const first = entries[0];
+    const autoTitle =
+      entries.length === 1
+        ? `[群记忆沉淀] ${String(first.text).slice(0, 48)}`
+        : `[群记忆专题] ${String(first.scopeTitle || "团队共识")}（${entries.length} 条）`;
+    const title = String(p.title || "").trim() || autoTitle;
+    const summary =
+      String(p.summary || "").trim() ||
+      `从增强记忆库（group-memory）升格沉淀的 ${entries.length} 条长期共识：${entries
+        .slice(0, 3)
+        .map((e) => `[${zhLabels[e.kind] || e.kind}] ${e.text}`)
+        .join("；")}`.slice(0, 600);
+
+    const grouped = new Map();
+    for (const e of entries) {
+      const k = zhLabels[e.kind] || e.kind || "经验";
+      let arr = grouped.get(k);
+      if (!arr) {
+        arr = [];
+        grouped.set(k, arr);
+      }
+      arr.push(e);
+    }
+    const outline = [...grouped.entries()].map(([label, arr]) => ({
+      title: `${label} (${arr.length})`,
+      level: 1,
+      hint: "group-memory",
+    }));
+    const noteLines = [
+      "以下内容由增强记忆库（`group-memory`）高价值/溢出条目一键升格归档至外脑长期知识库：",
+      "",
+    ];
+    for (const [label, arr] of grouped.entries()) {
+      noteLines.push(`### ${label}`);
+      for (const e of arr) {
+        const meta = [e.scopeTitle, e.helpful ? `👍${e.helpful}` : "", e.pinned ? "置顶" : ""]
+          .filter(Boolean)
+          .join(" · ");
+        noteLines.push(`- ${e.text}${meta ? ` _(${meta})_` : ""}`);
+      }
+      noteLines.push("");
+    }
+    const extraTags = Array.isArray(p.tags)
+      ? p.tags
+      : typeof p.tags === "string"
+        ? p.tags.split(/[,，]/u)
+        : [];
+    const tags = [
+      "群记忆沉淀",
+      "from-group-memory",
+      ...new Set(entries.map((e) => zhLabels[e.kind] || e.kind).filter(Boolean)),
+      ...extraTags,
+    ];
+    const problems = Array.isArray(p.problems) && p.problems.length
+      ? p.problems
+      : p.resolveGapQuery
+        ? [String(p.resolveGapQuery)]
+        : [title.replace(/^\[.*?\]\s*/u, "")];
+
+    const doc = await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "note",
+      title,
+      summary,
+      outline,
+      problems,
+      tags,
+      notes: noteLines.join("\n").trim(),
+      createdBy: "group-memory-promote",
+    });
+    if (p.resolveGapId) {
+      try {
+        store.updateSearchGapStatus(p.resolveGapId, { status: "resolved", resolvedDocId: doc.id });
+      } catch {
+        // ignore
+      }
+    }
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      await embedDocument(store, doc.id).catch(() => {});
+    }
+    return toJsonSafe({ document: store.getDocument(doc.id, { includeSegments: true }) });
+  });
+  registerHandler("doc.formatMemoryRule", async (params) => {
+    const p = params || {};
+    const doc = store.getDocument(p.docId || p.doc);
+    if (!doc) throw new Error("Document index not found");
+    return toJsonSafe({
+      line: formatDocAsGroupMemoryLine(doc, {
+        kind: p.kind || "rule",
+        locale: p.locale || "zh-CN",
+      }),
+    });
+  });
+  registerHandler("room.previewNavCard", async (params) => {
+    const p = params || {};
+    const roomId = String(p.roomId || "").trim().toLowerCase();
+    if (!roomId) throw new Error("roomId is required");
+    const mountedKbs = store.getEffectiveKnowledgeBasesForRoom(roomId);
+    const docs = [];
+    for (const kb of mountedKbs) {
+      for (const d of store.listDocuments(kb.id, { includeDisabled: false })) {
+        docs.push(d);
+      }
+    }
+    // Prioritize Folder MOCs and most-hit / most-helpful index cards
+    docs.sort((a, b) => {
+      const aMoc = a.sourceType === "dir_ref" ? 1 : 0;
+      const bMoc = b.sourceType === "dir_ref" ? 1 : 0;
+      return (
+        bMoc - aMoc ||
+        (b.hitCount || 0) - (a.hitCount || 0) ||
+        (b.helpfulCount || 0) - (a.helpfulCount || 0) ||
+        (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+      );
+    });
+    const openGapCount = store.listSearchGaps({ status: "open", roomId, limit: 50 }).length;
+    const sectionBody = buildKbNavigationCardBody({
+      roomId,
+      mountedKbs,
+      topDocs: docs.slice(0, 6),
+      openGapCount,
+      locale: p.locale || "zh-CN",
+      maxBytes: Number(p.maxBytes) || 900,
+    });
+    const projection = projectKbNavCard({
+      roomId,
+      currentContent: String(p.currentContent ?? ""),
+      sectionBody,
+      limit: Number(p.limit) || 4096,
+      remove: p.remove === true,
+    });
+    return toJsonSafe({
+      roomId,
+      mountedKbCount: mountedKbs.length,
+      docCount: docs.length,
+      sectionBody,
+      ...projection,
     });
   });
 

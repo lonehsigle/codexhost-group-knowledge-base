@@ -9,7 +9,19 @@
 - 借鉴 [OpenViking](https://github.com/volcengine/OpenViking) 与 [Basic Memory](https://github.com/basicmachines-co/basic-memory)：分层外脑按需展开（L0 摘要 → L1 大纲目录 → L2 原文行段）、**`[[wikilinks]]` 双向知识图谱**（正向引用 / 反向链接 / 相关文档）与**修订历史无损回滚**；
 - 借鉴 [mcp-memory-service](https://github.com/doobidoo/mcp-memory-service)：**知识缺口雷达（Search Gaps）自动闭环**、写入防重保护与无密钥便携 JSON 备份。
 
-## 核心特性（v1.1.0）
+## 核心特性（v1.2.0）
+
+- **文件夹目录与压缩包开箱即用（新增）**
+  - **本机文件夹零复制挂载 & 增量同步**：输入本地目录路径即可递归扫描建索引（不复制原文件），自动跳过 `.DS_Store`、`__MACOSX`、`.git`、依赖目录及符号链接；随时点击 **「增量同步」** 即可自动为新增文件建卡、刷新变更文件大纲（完整保留人工撰写的备注与关联问题）并将已删文件标为 `missing`；
+  - **浏览器选择 / 拖拽整个文件夹**：支持 `<input webkitdirectory>` 与拖放区递归读取文件夹，按原始相对目录层级落盘 `vault/<kbSlug>/bundles/...` 并批量建索引；
+  - **拖拽 / 上传 `.zip` / `.tar.gz` / `.tgz` / `.tar` 压缩包**：纯 Node 22 原生 `Buffer + node:zlib` 零依赖解包（内置防 Zip Slip 路径穿越、防 Zip Bomb 解压上限与中文文件名容错），自动落盘托管并一键批量入库；
+  - **自动生成目录总览图谱卡（Folder MOC）**：每次目录/压缩包入库自动维护一张 `dir_ref` 总览索引卡，包含子目录结构与全部子文件的 `[[doc-xxxxxx]]` 双向互链，MCP `kb_get_doc_index` 读取 MOC 卡时一并返回 `folderChildren` 子文件清单；含 PDF 时提供一键 **「✦ 交给会话补全 PDF 摘要与页码」**。
+- **与群记忆（`group-memory` / 群共享记忆）三层脑深度联动（新增）**
+  - **外脑导航卡零冲突同步**：在「群聊挂载」页和群聊右侧栏一键将本群已挂载外脑目录同步进 CodexHost 原生群共享记忆，采用独立标记段 `<!-- group-kb:v1:<gap>:<sha256> --> ... <!-- group-kb:end -->`，逐字节保留人工笔记与 `group-memory` 的 `<!-- group-memory:... -->` 段落，内置 4 KiB 字节预算可视化、手工修改防覆盖保护与一键撤回；
+  - **只读联合召回与纠错覆盖预警**：`kb_search`、轻量 `POST /query`、管理台命中测试与群聊右侧栏默认只读桥接同机 `group-memory` SQLite（严格 `readOnly: true` 短句柄，严格按群隔离绝不跨群泄露），当命中最新 `[correction]` / `[rule]` / `[decision]` 时在结果顶部醒目预警 **「⚠️ 群记忆最新校正/规则优先于较旧外脑文档」**；
+  - **温记忆 ↔ 冷外脑双向流转**：
+    - *温 → 冷*：顶栏 **「🧠 从群记忆沉淀」** 抽屉复刻 `group-memory` 权重与半衰期衰减公式，自动识别高赞、置顶、4 KiB 溢出与衰减预警条目一键升格归档；知识缺口雷达同步反查 `group-memory` 线索并支持 **「✦ 用群记忆补齐」** 一键闭环消除缺口；
+    - *冷 → 温*：任意外脑索引卡支持点击 **「提炼红线」**，一键生成严格匹配 `group-memory` 提取正则的单行规则（`规则：...（详见外脑 [doc-xxxx]）`），发到群聊即可被自动收录。
 
 - **零配置外脑索引模式 + 真实 FTS5 BM25 检索（默认开箱即用）**
   - 不配置任何 Embedding 模型即可直接导入 **PDF、Markdown、TXT、本地目录、URL 或笔记**；
@@ -41,12 +53,12 @@
 | 工具名 | 权限标注 | 说明 |
 | --- | --- | --- |
 | `kb_list` | `Read-Only` | 列出当前群聊或全局可用知识库、索引模式、文档数及 `agentContext` 指南 |
-| `kb_search` | `Read-Only` | 外脑混合检索（BM25 / 向量 RRF / 可选 Rerank），支持 `intent`、`tags`、`ext`、`minScore` 过滤 |
+| `kb_search` | `Read-Only` | 外脑混合检索（BM25 / 向量 RRF / 可选 Rerank），支持 `intent`、`tags`、`ext`、`minScore` 过滤，并自动只读联查群记忆返回纠错覆盖预警 |
 | `kb_list_docs` | `Read-Only` | 浏览知识库中的外脑索引卡目录、版本、命中数与源文件健康状态 |
-| `kb_get_doc_index` | `Read-Only` | 读取单篇完整索引卡（摘要、大纲、关联问题、双向 `[[wikilinks]]` 图谱与路径指针） |
+| `kb_get_doc_index` | `Read-Only` | 读取单篇完整索引卡（摘要、大纲、关联问题、双向 `[[wikilinks]]` 图谱、路径指针；Folder MOC 卡同时返回 `folderChildren`） |
 | `kb_batch_get` | `Read-Only` | 单次批量读取多篇索引卡（最多 20 篇），显著降低群聊 Agent 往返轮次 |
 | `kb_read_content` | `Read-Only` | 按需读取原文片段/分段；纯文本支持 `startLine` + `maxLines` 行号或 `docId:start:max` 简写，PDF 返回路径与页码提示 |
-| `kb_get_gaps` | `Read-Only` | 拉取当前知识库高频未命中/低分知识缺口列表，便于 Agent 主动协助补齐 |
+| `kb_get_gaps` | `Read-Only` | 拉取当前知识库高频未命中/低分知识缺口列表（自动附带 `group-memory` 关联线索 `memoryClues`），便于一键补齐 |
 | `kb_upsert_index` | `Write` | 沉淀群聊结论或新建/更新索引卡；内置防重保护（`force: true` 跳过），支持 `resolveGapId` 自动闭环知识缺口 |
 | `kb_feedback` | `Write` | 标记检索结果 `helpful` / `stale` 并可附加改进 `comment`，沉淀人工或 Agent 校准线索 |
 
@@ -79,9 +91,9 @@
 需要 Node.js 22.5+（内置 `node:sqlite`），无第三方依赖：
 
 ```bash
-npm test        # 运行零配置外脑索引、BM25+向量/重排、图谱/修订/备份、MCP 9 工具、非阻塞启动全套单测
-npm run pack    # 校验版本与静态安全扫描，打包 dist/group-knowledge-base-v1.1.0.zip
-npm run preview # 启动本地交互预览（同时展示完整管理页与模拟群聊右侧栏）
+npm test        # 运行零配置索引、文件夹/压缩包、群记忆三层脑联动、BM25+向量/重排、MCP 9 工具全套 13 项测试
+npm run pack    # 校验版本与静态安全扫描，打包 dist/group-knowledge-base-v1.2.0.zip
+npm run preview # 启动本地交互预览（内置模拟 group-memory 数据库、示例文件夹与群共享记忆接口）
 ```
 
 ## 界面预览
