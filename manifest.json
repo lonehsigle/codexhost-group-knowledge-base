@@ -1,0 +1,104 @@
+{
+  "manifestVersion": 2,
+  "id": "group-knowledge-base",
+  "name": {
+    "en": "External Brain Knowledge Base (MCP)",
+    "zh-CN": "外脑知识库 (MCP)"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "Mount external knowledge bases into CodexHost Group Chat via a local MCP server. Works zero-config in index-first mode (PDF/Markdown without heavy parsing), upgrades smoothly with optional embedding/rerank models, and supports CodexHost session-assisted indexing.",
+    "zh-CN": "以独立本地 MCP 服务为 CodexHost 群聊挂载外脑知识库：未配置向量模型即可零解析导入 PDF/Markdown 并以索引卡形式新建保存，支持调用 CodexHost 会话协助整理建索引，配置向量模型后平滑升级混合语义检索。"
+  },
+  "details": {
+    "en": "An index-first External Brain knowledge base extension for CodexHost Desktop and CH Web, inspired by MaxKB while staying lightweight and zero-dependency (Node 22+ native SQLite + FTS5).\n\n- **Zero-Config External Brain Mode**: Import local PDF, Markdown, TXT, directories, or drag-and-drop files without configuring any embedding model or heavy parser. Files are saved as structured Index Cards (title, summary, outline/page hints, MaxKB-style related problems, tags, notes, and source path) with readable `.index.md` mirrors.\n- **Optional Vector & Rerank Upgrade**: Configure any OpenAI-compatible, Ollama, SiliconFlow, DashScope, or Jina embedding/rerank model in the plugin page to unlock hybrid FTS5 + vector RRF search and Markdown chunking.\n- **Session-Assisted Import**: Reuse running CodexHost Harnesses directly (zero API key setup) to read local PDFs/Markdowns, draft structured index cards, iterate via follow-up instructions, and save atomically.\n- **Per-Group Mounting & Local MCP**: Mount one or more knowledge bases per group room, inspect retrieval with Hit Test, and connect agents via Streamable HTTP (`/mcp`, `/mcp/room/<roomId>`, `/mcp/kb/<slug>`), Legacy SSE, or stdio bridge.",
+    "zh-CN": "面向 CodexHost Desktop 与 CH Web 的轻量零依赖「外脑知识库」插件（Node 22+ 原生 SQLite + FTS5），借鉴 MaxKB 的知识库/关联问题/命中测试体系，同时坚持索引优先、按需读取。\n\n- **零配置外脑索引模式（默认）**：无需配置向量模型或重型解析器，直接导入 PDF、Markdown、TXT、目录或拖拽上传文件；文件以结构化「外脑索引卡」（标题、摘要、章节/页码目录、MaxKB 风格关联问题、标签、备注与路径指针）新建并同步生成人类可读 `.index.md` 索引文件，PDF 零解析即可供群聊 Agent 按图索骥按需直读。\n- **可选向量与重排模型平滑升级**：在插件页面配置 OpenAI 兼容 / Ollama / 硅基流动 / 通义千问 / Jina 等 Embedding 与 Rerank 模型后，自动升级为 FTS5 + 向量 RRF 混合检索，支持 Markdown 智能分段与命中测试。\n- **CodexHost 会话协助导入**：免填第三方 LLM 密钥，直接调用本机已就绪的 CodexHost 会话 Agent 阅读 PDF/Markdown 并生成索引卡草案，支持追加指令微调后一键入库。\n- **群聊按需挂载与独立本地 MCP**：支持每个群聊自由挂载多知识库，提供群聊右侧栏原地操作与跨端管理台，内置 Streamable HTTP（`/mcp`、`/mcp/room/<roomId>`、`/mcp/kb/<slug>`）、Legacy SSE 及 stdio 桥接与一键接入引导。"
+  },
+  "author": "lonehsigle",
+  "repository": "https://github.com/lonehsigle/codexhost-group-knowledge-base",
+  "categories": ["workflow", "tools", "integrations"],
+  "icon": "assets/icon.png",
+  "screenshots": [
+    "assets/screenshot-main.png",
+    "assets/screenshot-hittest.png"
+  ],
+  "settingsSchema": [
+    {
+      "key": "mcpEnabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable local MCP server",
+        "zh-CN": "启用本地 MCP 服务"
+      },
+      "description": {
+        "en": "Expose External Brain knowledge base tools over localhost HTTP/SSE for group chat agents.",
+        "zh-CN": "在 127.0.0.1 上暴露外脑知识库 MCP 工具，供群聊与单聊 Agent 调用。"
+      },
+      "default": true
+    },
+    {
+      "key": "mcpPort",
+      "type": "number",
+      "label": {
+        "en": "Local MCP port",
+        "zh-CN": "本地 MCP 监听端口"
+      },
+      "description": {
+        "en": "Loopback TCP port for http://127.0.0.1:<port>/mcp (1024-65535).",
+        "zh-CN": "用于 http://127.0.0.1:<port>/mcp 的本机回环端口（1024–65535）。"
+      },
+      "min": 1024,
+      "max": 65535,
+      "step": 1,
+      "default": 39745
+    },
+    {
+      "key": "mcpToken",
+      "type": "string",
+      "label": {
+        "en": "Optional MCP Bearer token",
+        "zh-CN": "可选 MCP 访问令牌 (Bearer Token)"
+      },
+      "description": {
+        "en": "Leave empty for loopback-only access without token, or set a shared secret to require Authorization: Bearer <token>.",
+        "zh-CN": "留空表示仅限本机回环访问；填写后要求 MCP 请求携带 Authorization: Bearer <token>。"
+      },
+      "placeholder": {
+        "en": "Optional secret token",
+        "zh-CN": "可选密钥（默认留空）"
+      },
+      "default": ""
+    },
+    {
+      "key": "mirrorIndexMarkdown",
+      "type": "boolean",
+      "label": {
+        "en": "Mirror index cards as .index.md files",
+        "zh-CN": "同步生成可读 .index.md 索引文件"
+      },
+      "description": {
+        "en": "Write a human-readable INDEX.md and per-document .index.md under the extension data directory whenever index cards change.",
+        "zh-CN": "每次新建或更新索引卡时，在扩展数据目录的 indexes/ 下同步维护可读的 INDEX.md 与单文件 .index.md。"
+      },
+      "default": true
+    }
+  ],
+  "web": {
+    "apiVersion": 1,
+    "entry": "web/index.mjs",
+    "style": "web/style.css"
+  },
+  "page": {
+    "apiVersion": 1,
+    "entry": "page/index.mjs",
+    "style": "page/style.css",
+    "title": {
+      "en": "External Brain KB",
+      "zh-CN": "外脑知识库"
+    }
+  },
+  "backend": {
+    "apiVersion": 1,
+    "entry": "backend/index.mjs"
+  }
+}

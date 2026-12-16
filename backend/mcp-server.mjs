@@ -1,0 +1,990 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "./retrieval.mjs";
+import { findGroupRoomByThreadId, getGroupRoom, listGroupRooms } from "./rooms.mjs";
+import { renderKbCatalogMarkdown, toJsonSafe } from "./store.mjs";
+
+function loadManifestVersion() {
+  try {
+    const raw = readFileSync(new URL("../manifest.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.version === "string" && parsed.version.trim()) return parsed.version.trim();
+  } catch {
+    // ignore
+  }
+  return "1.0.0";
+}
+
+const SERVER_INFO = {
+  name: "codexhost-group-knowledge-base",
+  version: loadManifestVersion(),
+};
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_BATCH_SIZE = 32;
+const MAX_HTTP_SESSIONS = 1024;
+const MAX_SSE_CLIENTS = 64;
+
+export const MCP_TOOL_DEFINITIONS = [
+  {
+    name: "kb_list",
+    description:
+      "List mounted External Brain knowledge bases visible to the current group chat room (or all knowledge bases if unscoped), including document counts, scope, and whether vector hybrid retrieval or zero-config index mode is active.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        roomId: { type: "string", description: "Optional CodexHost Group Chat room UUID." },
+        threadId: {
+          type: "string",
+          description: "Optional native Thread ID used to auto-discover the owning group chat room.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_search",
+    description:
+      "Search External Brain knowledge bases mounted to this group chat. Works in Zero-Config External Brain Index mode (searching titles, summaries, outlines, tags, MaxKB-style related problems, notes) and upgrades automatically to hybrid vector + rerank search when models are configured. Returns compact index hits with local filePath pointers so you can read original PDFs/Markdowns on demand.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Natural language question or keywords to search." },
+        roomId: { type: "string", description: "Optional group room UUID to scope search to its mounted KBs." },
+        threadId: { type: "string", description: "Optional native Thread ID to auto-resolve the group room." },
+        kb: { type: "string", description: "Optional specific knowledge base ID or slug filter." },
+        mode: {
+          type: "string",
+          enum: ["auto", "index", "vector", "hybrid"],
+          description: "Retrieval mode (default 'auto').",
+        },
+        topK: { type: "integer", minimum: 1, maximum: 20, description: "Max hits to return (default 6)." },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_list_docs",
+    description:
+      "Browse indexed documents (PDF, Markdown, directories, URLs, notes) inside mounted External Brain knowledge bases with optional tag, extension, or keyword filter.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        roomId: { type: "string", description: "Optional group room UUID." },
+        threadId: { type: "string", description: "Optional native Thread ID." },
+        kb: { type: "string", description: "Optional knowledge base ID or slug." },
+        tag: { type: "string", description: "Optional tag filter." },
+        ext: { type: "string", description: "Optional file extension filter (e.g. '.pdf', '.md')." },
+        query: { type: "string", description: "Optional substring filter." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max documents to list (default 30)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_get_doc_index",
+    description:
+      "Get the full External Brain Index Card of a single document (summary, full chapter/page outline, related problems, notes, parseMode, health status, and exact local filePath).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Document UUID or shortId (e.g. 'doc-a1b2c3')." },
+        roomId: { type: "string", description: "Optional group room UUID for scope check." },
+        threadId: { type: "string", description: "Optional native Thread ID for scope check." },
+      },
+      required: ["doc"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_read_content",
+    description:
+      "Read a bounded excerpt of an indexed plain-text / Markdown / note document by heading or line range. For unparsed PDFs or binary files, returns the exact local filePath and page/chapter outline so you can open the file directly with your native reading tools.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Document UUID or shortId." },
+        heading: { type: "string", description: "Optional Markdown heading substring to jump to." },
+        startLine: { type: "integer", minimum: 1, description: "1-based start line (default 1)." },
+        maxLines: { type: "integer", minimum: 10, maximum: 300, description: "Max lines to read (default 120)." },
+        roomId: { type: "string", description: "Optional group room UUID for scope check." },
+        threadId: { type: "string", description: "Optional native Thread ID for scope check." },
+      },
+      required: ["doc"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_upsert_index",
+    description:
+      "Create or update an External Brain Index Card in a writable knowledge base (saves files as index cards without heavy parsing, and mirrors to .index.md). Use this to contribute distilled documentation pointers or notes back into the shared External Brain.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Optional existing doc UUID or shortId to update; omit to create new." },
+        kb: { type: "string", description: "Target knowledge base ID or slug (defaults to first writable mounted KB)." },
+        roomId: { type: "string", description: "Optional group room UUID." },
+        threadId: { type: "string", description: "Optional native Thread ID." },
+        title: { type: "string", description: "Index card title." },
+        sourceType: {
+          type: "string",
+          enum: ["file_ref", "dir_ref", "url", "note"],
+          description: "Source pointer type (default 'file_ref' if filePath given, else 'note').",
+        },
+        filePath: { type: "string", description: "Local absolute file/directory path or URL." },
+        summary: { type: "string", description: "Concise summary of what this resource covers." },
+        outline: {
+          type: "array",
+          description: "Optional chapter/page map items: { title, level?, hint? } or strings.",
+          items: {
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                properties: {
+                  title: { type: "string" },
+                  level: { type: "integer" },
+                  hint: { type: "string" },
+                },
+                required: ["title"],
+              },
+            ],
+          },
+        },
+        problems: {
+          type: "array",
+          items: { type: "string" },
+          description: "MaxKB-style related questions that should trigger this document.",
+        },
+        tags: { type: "array", items: { type: "string" }, description: "Topic tags." },
+        notes: { type: "string", description: "Caveats, key excerpts, or full note body." },
+        actor: { type: "string", description: "Caller handle or agent name (e.g. '@architect')." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "kb_feedback",
+    description:
+      "Record helpful or outdated feedback on an External Brain document index to improve ranking and alert humans when a pointer needs refreshing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Document UUID or shortId." },
+        kind: { type: "string", enum: ["helpful", "outdated"], description: "Feedback type." },
+      },
+      required: ["doc", "kind"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function constantTimeTokenMatch(provided, expected) {
+  const a = createHash("sha256").update(String(provided)).digest();
+  const b = createHash("sha256").update(String(expected)).digest();
+  return timingSafeEqual(a, b);
+}
+
+function isAllowedHostHeader(hostHeader) {
+  if (!hostHeader) return true;
+  const host = String(hostHeader).trim().toLowerCase();
+  return (
+    host === "127.0.0.1" ||
+    host.startsWith("127.0.0.1:") ||
+    host === "localhost" ||
+    host.startsWith("localhost:") ||
+    host === "[::1]" ||
+    host.startsWith("[::1]:")
+  );
+}
+
+function isAllowedOriginHeader(originHeader) {
+  if (!originHeader) return true;
+  try {
+    const u = new URL(originHeader);
+    return (
+      u.hostname === "127.0.0.1" ||
+      u.hostname === "localhost" ||
+      u.hostname === "::1" ||
+      u.protocol === "file:" ||
+      u.protocol === "app:"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseScopedRoute(pathname) {
+  if (pathname === "/mcp" || pathname === "/mcp/") {
+    return { kind: "mcp", scopeType: "all", scopeId: null };
+  }
+  const roomMatch = /^\/mcp\/room\/([^/]+)\/?$/u.exec(pathname);
+  if (roomMatch) {
+    return { kind: "mcp", scopeType: "room", scopeId: decodeURIComponent(roomMatch[1]).toLowerCase() };
+  }
+  const kbMatch = /^\/mcp\/kb\/([^/]+)\/?$/u.exec(pathname);
+  if (kbMatch) {
+    return { kind: "mcp", scopeType: "kb", scopeId: decodeURIComponent(kbMatch[1]) };
+  }
+  if (pathname === "/sse" || pathname === "/sse/") {
+    return { kind: "sse", scopeType: "all", scopeId: null };
+  }
+  const sseRoomMatch = /^\/sse\/room\/([^/]+)\/?$/u.exec(pathname);
+  if (sseRoomMatch) {
+    return { kind: "sse", scopeType: "room", scopeId: decodeURIComponent(sseRoomMatch[1]).toLowerCase() };
+  }
+  if (pathname === "/messages" || pathname === "/messages/") {
+    return { kind: "messages", scopeType: "all", scopeId: null };
+  }
+  if (pathname === "/health" || pathname === "/health/") {
+    return { kind: "health", scopeType: "all", scopeId: null };
+  }
+  return { kind: "not_found", scopeType: "all", scopeId: null };
+}
+
+function formatDocCardMarkdown(doc, kbName = "") {
+  const lines = [
+    `# [${doc.shortId}] ${doc.title}`,
+    `- **Knowledge Base**: ${kbName || doc.kbId}`,
+    `- **Type**: ${doc.ext || doc.sourceType} | **Source**: ${doc.sourceType} | **Parse Mode**: ${doc.parseMode} | **Status**: ${doc.status}`,
+  ];
+  if (doc.filePath) lines.push(`- **Local Path**: \`${doc.filePath}\``);
+  if (doc.tags?.length) lines.push(`- **Tags**: ${doc.tags.join(", ")}`);
+  if (doc.summary) lines.push("", "## Summary", doc.summary);
+  if (doc.outline?.length) {
+    lines.push("", "## Outline / Page Map");
+    for (const o of doc.outline) {
+      const indent = "  ".repeat(Math.max(0, (o.level || 1) - 1));
+      lines.push(`${indent}- ${o.title}${o.hint ? ` (${o.hint})` : ""}`);
+    }
+  }
+  if (doc.problems?.length) {
+    lines.push("", "## Related Questions");
+    for (const p of doc.problems) lines.push(`- ${p.question}`);
+  }
+  if (doc.notes) lines.push("", "## Notes", doc.notes);
+  return lines.join("\n");
+}
+
+export class McpKnowledgeServer {
+  constructor({ store, hostDataDir, fetchImpl = fetch }) {
+    this.store = store;
+    this.hostDataDir = hostDataDir;
+    this.fetchImpl = fetchImpl;
+    this.server = null;
+    this.port = null;
+    this.token = "";
+    this.running = false;
+    this.lastError = null;
+    this.sessions = new Map();
+    this.sseClients = new Map();
+  }
+
+  getStatus() {
+    const base = this.running && this.port ? `http://127.0.0.1:${this.port}` : null;
+    return {
+      running: this.running,
+      port: this.port,
+      url: base ? `${base}/mcp` : null,
+      sseUrl: base ? `${base}/sse` : null,
+      roomUrlTemplate: base ? `${base}/mcp/room/<roomId>` : null,
+      kbUrlTemplate: base ? `${base}/mcp/kb/<kbSlug>` : null,
+      hasToken: Boolean(this.token),
+      error: this.lastError,
+      activeSessions: this.sessions.size + this.sseClients.size,
+    };
+  }
+
+  setToken(token) {
+    this.token = typeof token === "string" ? token.trim() : "";
+  }
+
+  async start({ port, token = "" }) {
+    const targetPort = Number(port);
+    if (!Number.isInteger(targetPort) || targetPort < 0 || targetPort > 65535) {
+      throw new Error(`Invalid MCP port: ${port}`);
+    }
+    this.token = typeof token === "string" ? token.trim() : "";
+    await this.stop();
+
+    const srv = createServer((req, res) => {
+      void this.#handleHttpRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        }
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        srv.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        srv.off("error", onError);
+        resolve();
+      };
+      srv.once("error", onError);
+      srv.once("listening", onListening);
+      srv.listen(targetPort, "127.0.0.1");
+    });
+
+    const addr = srv.address();
+    this.server = srv;
+    this.port = typeof addr === "object" && addr ? addr.port : targetPort;
+    this.running = true;
+    this.lastError = null;
+    return this.getStatus();
+  }
+
+  async stop() {
+    for (const client of this.sseClients.values()) {
+      try {
+        client.res.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear();
+    this.sessions.clear();
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+    this.running = false;
+    this.port = null;
+  }
+
+  #checkAuthAndSecurity(req, res) {
+    if (!isAllowedHostHeader(req.headers.host)) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden Host header" }));
+      return false;
+    }
+    if (!isAllowedOriginHeader(req.headers.origin)) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden Origin header" }));
+      return false;
+    }
+    if (this.token) {
+      const auth = String(req.headers.authorization || "");
+      const provided = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+      if (!provided || !constantTimeTokenMatch(provided, this.token)) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized: invalid or missing Bearer token" }));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async #readBodyJson(req) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) throw new Error("Request body too large");
+      chunks.push(chunk);
+    }
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    if (!text) return null;
+    return JSON.parse(text);
+  }
+
+  async #handleHttpRequest(req, res) {
+    const parsedUrl = new URL(req.url || "/", `http://127.0.0.1:${this.port || 80}`);
+    const route = parseScopedRoute(parsedUrl.pathname);
+
+    if (route.kind === "health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(toJsonSafe({ ok: true, server: SERVER_INFO, status: this.getStatus() })));
+      return;
+    }
+
+    if (!this.#checkAuthAndSecurity(req, res)) return;
+
+    if (route.kind === "not_found") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    if (route.kind === "sse" && req.method === "GET") {
+      if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Too many SSE clients" }));
+        return;
+      }
+      const clientId = randomUUID();
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+      });
+      this.sseClients.set(clientId, { res, scope: { scopeType: route.scopeType, scopeId: route.scopeId } });
+      res.write(`event: endpoint\ndata: /messages?sessionId=${encodeURIComponent(clientId)}\n\n`);
+      const hb = setInterval(() => {
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          clearInterval(hb);
+        }
+      }, 25_000);
+      req.on("close", () => {
+        clearInterval(hb);
+        this.sseClients.delete(clientId);
+      });
+      return;
+    }
+
+    if (route.kind === "messages" && req.method === "POST") {
+      const clientId = parsedUrl.searchParams.get("sessionId") || "";
+      const client = this.sseClients.get(clientId);
+      if (!client) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Unknown SSE sessionId" }));
+        return;
+      }
+      let body;
+      try {
+        body = await this.#readBodyJson(req);
+      } catch (err) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }));
+        return;
+      }
+      const reply = await this.#handleJsonRpcPayload(body, client.scope);
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({ accepted: true }));
+      if (reply !== null) {
+        try {
+          client.res.write(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+        } catch {
+          this.sseClients.delete(clientId);
+        }
+      }
+      return;
+    }
+
+    // Streamable HTTP (/mcp, /mcp/room/:roomId, /mcp/kb/:kbSlug)
+    if (route.kind === "mcp") {
+      if (req.method === "DELETE") {
+        const sid = String(req.headers["mcp-session-id"] || "").trim();
+        if (sid) this.sessions.delete(sid);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            toJsonSafe({
+              server: SERVER_INFO,
+              scope: { type: route.scopeType, id: route.scopeId },
+              tools: MCP_TOOL_DEFINITIONS.map((t) => t.name),
+            }),
+          ),
+        );
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+
+      let body;
+      try {
+        body = await this.#readBodyJson(req);
+      } catch (err) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }));
+        return;
+      }
+
+      let sid = String(req.headers["mcp-session-id"] || "").trim();
+      const isInit = !Array.isArray(body) && body?.method === "initialize";
+      if (isInit) {
+        if (this.sessions.size >= MAX_HTTP_SESSIONS) {
+          const oldest = this.sessions.keys().next().value;
+          if (oldest) this.sessions.delete(oldest);
+        }
+        sid = randomUUID();
+        this.sessions.set(sid, {
+          createdAt: Date.now(),
+          protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.has(body?.params?.protocolVersion)
+            ? body.params.protocolVersion
+            : "2025-03-26",
+        });
+      }
+
+      const reply = await this.#handleJsonRpcPayload(body, {
+        scopeType: route.scopeType,
+        scopeId: route.scopeId,
+      });
+
+      const headers = { "content-type": "application/json; charset=utf-8" };
+      if (sid) headers["mcp-session-id"] = sid;
+      const proto = this.sessions.get(sid)?.protocolVersion || "2025-03-26";
+      headers["mcp-protocol-version"] = proto;
+
+      if (reply === null) {
+        res.writeHead(202, headers);
+        res.end();
+        return;
+      }
+      res.writeHead(200, headers);
+      res.end(JSON.stringify(reply));
+    }
+  }
+
+  async #handleJsonRpcPayload(payload, routeScope) {
+    if (Array.isArray(payload)) {
+      if (payload.length === 0 || payload.length > MAX_BATCH_SIZE) {
+        return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid batch size" } };
+      }
+      const replies = [];
+      for (const msg of payload) {
+        const r = await this.#dispatchSingleRpc(msg, routeScope);
+        if (r !== null) replies.push(r);
+      }
+      return replies.length ? replies : null;
+    }
+    return await this.#dispatchSingleRpc(payload, routeScope);
+  }
+
+  async #dispatchSingleRpc(msg, routeScope) {
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      return {
+        jsonrpc: "2.0",
+        id: msg?.id ?? null,
+        error: { code: -32600, message: "Invalid JSON-RPC request" },
+      };
+    }
+    const isNotification = !Object.prototype.hasOwnProperty.call(msg, "id");
+    const id = msg.id;
+
+    try {
+      let result;
+      switch (msg.method) {
+        case "initialize": {
+          const requested = msg.params?.protocolVersion;
+          const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+          result = {
+            protocolVersion,
+            serverInfo: SERVER_INFO,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+            },
+            instructions:
+              "External Brain Knowledge Base MCP. Call kb_list to inspect mounted knowledge bases, kb_search to find index cards/chunks, kb_get_doc_index for full outlines & local filePath pointers, and kb_read_content for plain-text excerpts. For unparsed PDFs, open the returned filePath directly.",
+          };
+          break;
+        }
+        case "notifications/initialized":
+        case "notifications/cancelled":
+          return null;
+        case "ping":
+          result = {};
+          break;
+        case "tools/list":
+          result = { tools: MCP_TOOL_DEFINITIONS };
+          break;
+        case "tools/call":
+          result = await this.#callTool(msg.params?.name, msg.params?.arguments || {}, routeScope);
+          break;
+        case "resources/list":
+          result = await this.#listResources(routeScope);
+          break;
+        case "resources/templates/list":
+          result = {
+            resourceTemplates: [
+              {
+                uriTemplate: "external-brain://kb/{slug}/index",
+                name: "Knowledge Base Index Catalog",
+                mimeType: "text/markdown",
+                description: "Markdown index catalog for a specific knowledge base.",
+              },
+              {
+                uriTemplate: "external-brain://room/{roomId}/catalog",
+                name: "Group Room External Brain Catalog",
+                mimeType: "text/markdown",
+                description: "Combined External Brain catalog mounted to a CodexHost group chat room.",
+              },
+            ],
+          };
+          break;
+        case "resources/read":
+          result = await this.#readResource(msg.params?.uri, routeScope);
+          break;
+        default:
+          if (isNotification) return null;
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `Method not found: ${msg.method}` },
+          };
+      }
+
+      if (isNotification) return null;
+      return { jsonrpc: "2.0", id, result: toJsonSafe(result) };
+    } catch (err) {
+      if (isNotification) return null;
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32000,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  /**
+   * Resolves effective roomId and visible Knowledge Bases respecting hard route scoping
+   * (`/mcp/room/:roomId`, `/mcp/kb/:slug`) as well as tool arguments (`roomId`, `threadId`, `kb`).
+   */
+  async #resolveVisibleScope(args = {}, routeScope = { scopeType: "all", scopeId: null }) {
+    if (routeScope.scopeType === "kb" && routeScope.scopeId) {
+      const kb = this.store.getKnowledgeBase(routeScope.scopeId);
+      if (!kb) throw new Error(`Scoped knowledge base '${routeScope.scopeId}' not found`);
+      return { roomId: null, room: null, kbs: [kb], hardScoped: true };
+    }
+
+    let roomId =
+      routeScope.scopeType === "room" && routeScope.scopeId
+        ? routeScope.scopeId
+        : typeof args.roomId === "string" && args.roomId.trim()
+          ? args.roomId.trim().toLowerCase()
+          : null;
+    let room = null;
+
+    if (!roomId && typeof args.threadId === "string" && args.threadId.trim()) {
+      const found = await findGroupRoomByThreadId(this.hostDataDir, args.threadId.trim());
+      if (found) {
+        roomId = found.room.roomId;
+        room = found.room;
+      }
+    } else if (roomId) {
+      room = await getGroupRoom(this.hostDataDir, roomId);
+    }
+
+    let kbs = roomId
+      ? this.store.getEffectiveKnowledgeBasesForRoom(roomId)
+      : this.store.listKnowledgeBases();
+
+    if (typeof args.kb === "string" && args.kb.trim()) {
+      const target = this.store.getKnowledgeBase(args.kb.trim());
+      if (!target) throw new Error(`Knowledge base '${args.kb}' not found`);
+      if (routeScope.scopeType === "room" && !kbs.some((k) => k.id === target.id)) {
+        throw new Error(`Knowledge base '${target.slug}' is not mounted to room ${roomId}`);
+      }
+      kbs = [target];
+    }
+
+    return {
+      roomId,
+      room,
+      kbs,
+      hardScoped: routeScope.scopeType !== "all",
+    };
+  }
+
+  async #callTool(name, args, routeScope) {
+    const fail = (message) => ({
+      isError: true,
+      content: [{ type: "text", text: String(message) }],
+    });
+
+    try {
+      if (name === "kb_list") {
+        const { roomId, room, kbs } = await this.#resolveVisibleScope(args, routeScope);
+        const defaultEmb = this.store.getDefaultModelProfile("embedding");
+        const defaultRerank = this.store.getDefaultModelProfile("rerank");
+        const summaryLines = [
+          `External Brain Mode: ${defaultEmb ? `Hybrid Vector (${defaultEmb.modelName})` : "Zero-Config Index-First (no embedding model needed)"}`,
+          roomId ? `Room: ${room?.title || roomId} (${roomId})` : "Scope: All visible knowledge bases",
+          `Mounted Knowledge Bases (${kbs.length}):`,
+          ...kbs.map(
+            (k) =>
+              `- [${k.slug}] **${k.name}** (${k.scope}, docs=${k.stats.enabledCount}/${k.stats.docCount}, writable=${k.allowAgentWrite})${k.description ? ` — ${k.description}` : ""}`,
+          ),
+        ];
+        return {
+          content: [{ type: "text", text: summaryLines.join("\n") }],
+          structuredContent: toJsonSafe({
+            roomId,
+            roomTitle: room?.title || null,
+            mode: defaultEmb ? "hybrid" : "index",
+            embeddingModel: defaultEmb?.modelName || null,
+            rerankModel: defaultRerank?.modelName || null,
+            knowledgeBases: kbs,
+          }),
+        };
+      }
+
+      if (name === "kb_search") {
+        const query = String(args.query ?? "").trim();
+        if (!query) return fail("query is required");
+        const { roomId, kbs } = await this.#resolveVisibleScope(args, routeScope);
+        const result = await searchKnowledgeBases(this.store, {
+          query,
+          kbIds: kbs.map((k) => k.id),
+          mode: args.mode || "auto",
+          topK: args.topK || 6,
+          fetchImpl: this.fetchImpl,
+        });
+        return {
+          content: [{ type: "text", text: formatSearchHitsMarkdown(result) }],
+          structuredContent: toJsonSafe({ roomId, ...result }),
+        };
+      }
+
+      if (name === "kb_list_docs") {
+        const { roomId, kbs } = await this.#resolveVisibleScope(args, routeScope);
+        const limit = Math.max(1, Math.min(100, Number(args.limit) || 30));
+        const kbNameMap = new Map(kbs.map((k) => [k.id, k.name]));
+        const docs = [];
+        for (const kb of kbs) {
+          for (const d of this.store.listDocuments(kb.id, {
+            query: args.query || "",
+            tag: args.tag || "",
+            ext: args.ext || "",
+            includeDisabled: false,
+          })) {
+            docs.push({ ...d, kbName: kbNameMap.get(d.kbId) || kb.name, kbSlug: kb.slug });
+          }
+        }
+        docs.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+        const sliced = docs.slice(0, limit);
+        const lines = [
+          `Indexed Documents (${sliced.length}/${docs.length}):`,
+          ...sliced.map(
+            (d) =>
+              `- [${d.shortId}] **${d.title}** (${d.kbName} | ${d.ext || d.sourceType} | ${d.parseMode} | ${d.status})${d.filePath ? `\n  Path: \`${d.filePath}\`` : ""}${d.summary ? `\n  Summary: ${d.summary.slice(0, 180)}` : ""}`,
+          ),
+        ];
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: toJsonSafe({ roomId, total: docs.length, documents: sliced }),
+        };
+      }
+
+      if (name === "kb_get_doc_index") {
+        const doc = this.store.getDocument(args.doc, { includeSegments: false });
+        if (!doc) return fail(`Document '${args.doc}' not found`);
+        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
+        if (hardScoped && !kbs.some((k) => k.id === doc.kbId)) {
+          return fail(`Document '${doc.shortId}' is outside this MCP endpoint's mounted scope`);
+        }
+        const kb = this.store.getKnowledgeBase(doc.kbId);
+        return {
+          content: [{ type: "text", text: formatDocCardMarkdown(doc, kb?.name || "") }],
+          structuredContent: toJsonSafe({ kbSlug: kb?.slug || "", kbName: kb?.name || "", document: doc }),
+        };
+      }
+
+      if (name === "kb_read_content") {
+        const doc = this.store.getDocument(args.doc);
+        if (!doc) return fail(`Document '${args.doc}' not found`);
+        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
+        if (hardScoped && !kbs.some((k) => k.id === doc.kbId)) {
+          return fail(`Document '${doc.shortId}' is outside this MCP endpoint's mounted scope`);
+        }
+        const excerpt = await this.store.readDocumentExcerpt(doc.id, {
+          heading: args.heading || "",
+          startLine: args.startLine || 1,
+          maxLines: args.maxLines || 120,
+        });
+        const text = excerpt.readableAsText
+          ? `# ${excerpt.title} (${excerpt.shortId}, L${excerpt.startLine}-L${excerpt.endLine}/${excerpt.totalLines})\nPath: \`${excerpt.filePath}\`\n\n${excerpt.content}`
+          : `# ${excerpt.title} (${excerpt.shortId})\n${excerpt.hint}\nPath: \`${excerpt.filePath}\`\n${
+              excerpt.outline?.length
+                ? `Outline:\n${excerpt.outline.map((o) => `- ${o.hint ? `[${o.hint}] ` : ""}${o.title}`).join("\n")}`
+                : ""
+            }`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: toJsonSafe(excerpt),
+        };
+      }
+
+      if (name === "kb_upsert_index") {
+        const { kbs } = await this.#resolveVisibleScope(args, routeScope);
+        if (args.doc) {
+          const existing = this.store.getDocument(args.doc);
+          if (!existing) return fail(`Document '${args.doc}' not found`);
+          const kb = this.store.getKnowledgeBase(existing.kbId);
+          if (!kb?.allowAgentWrite) {
+            return fail(`Knowledge base '${kb?.name || existing.kbId}' is read-only for agents.`);
+          }
+          if (routeScope.scopeType !== "all" && !kbs.some((k) => k.id === existing.kbId)) {
+            return fail("Target document is outside this endpoint scope");
+          }
+          const updated = await this.store.updateDocumentIndex(existing.id, {
+            title: args.title,
+            summary: args.summary,
+            outline: args.outline,
+            problems: args.problems,
+            tags: args.tags,
+            notes: args.notes,
+            filePath: args.filePath,
+          });
+          return {
+            content: [
+              { type: "text", text: `Updated External Brain index [${updated.shortId}] **${updated.title}** in '${kb.name}'.` },
+            ],
+            structuredContent: toJsonSafe({ action: "updated", document: updated }),
+          };
+        }
+
+        const targetKb = args.kb
+          ? kbs.find((k) => k.id === args.kb || k.slug.toLowerCase() === String(args.kb).toLowerCase()) ||
+            (routeScope.scopeType === "all" ? this.store.getKnowledgeBase(args.kb) : null)
+          : kbs.find((k) => k.allowAgentWrite) || kbs[0];
+
+        if (!targetKb) return fail("No writable target knowledge base found");
+        if (!targetKb.allowAgentWrite) {
+          return fail(`Knowledge base '${targetKb.name}' does not allow agent writes.`);
+        }
+
+        const sourceType =
+          args.sourceType || (args.filePath ? (/^https?:\/\//iu.test(args.filePath) ? "url" : "file_ref") : "note");
+        const created = await this.store.createDocumentIndex({
+          kbId: targetKb.id,
+          title: args.title,
+          sourceType,
+          filePath: args.filePath || "",
+          summary: args.summary || "",
+          outline: args.outline,
+          problems: args.problems,
+          tags: args.tags,
+          notes: args.notes || "",
+          createdBy: args.actor || "agent",
+        });
+
+        // Auto-embed index card silently if default embedding profile is configured
+        if (this.store.getDefaultModelProfile("embedding")) {
+          await embedDocument(this.store, created.id, { fetchImpl: this.fetchImpl }).catch(() => {});
+        }
+        const fresh = this.store.getDocument(created.id);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Created External Brain index [${fresh.shortId}] **${fresh.title}** in '${targetKb.name}' (parseMode=${fresh.parseMode}).`,
+            },
+          ],
+          structuredContent: toJsonSafe({ action: "created", kbSlug: targetKb.slug, document: fresh }),
+        };
+      }
+
+      if (name === "kb_feedback") {
+        const updated = this.store.recordDocumentFeedback(args.doc, args.kind);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Recorded '${args.kind}' feedback for [${updated.shortId}] ${updated.title} (helpful=${updated.helpfulCount}, outdated=${updated.outdatedCount}).`,
+            },
+          ],
+          structuredContent: toJsonSafe(updated),
+        };
+      }
+
+      return fail(`Unknown tool: ${name}`);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async #listResources(routeScope) {
+    const resources = [];
+    if (routeScope.scopeType === "all") {
+      resources.push({
+        uri: "external-brain://kbs",
+        name: "All External Brain Knowledge Bases",
+        mimeType: "application/json",
+        description: "Summary of all knowledge bases and retrieval mode.",
+      });
+      const rooms = await listGroupRooms(this.hostDataDir).catch(() => []);
+      for (const room of rooms.slice(0, 20)) {
+        resources.push({
+          uri: `external-brain://room/${room.roomId}/catalog`,
+          name: `Room External Brain: ${room.title}`,
+          mimeType: "text/markdown",
+          description: `External Brain catalog mounted to group room '${room.title}'.`,
+        });
+      }
+    } else if (routeScope.scopeType === "room" && routeScope.scopeId) {
+      resources.push({
+        uri: `external-brain://room/${routeScope.scopeId}/catalog`,
+        name: `Room External Brain Catalog`,
+        mimeType: "text/markdown",
+        description: "External Brain index catalog mounted to this group room.",
+      });
+    } else if (routeScope.scopeType === "kb" && routeScope.scopeId) {
+      const kb = this.store.getKnowledgeBase(routeScope.scopeId);
+      if (kb) {
+        resources.push({
+          uri: `external-brain://kb/${kb.slug}/index`,
+          name: `KB Index: ${kb.name}`,
+          mimeType: "text/markdown",
+          description: kb.description || "Knowledge base index catalog.",
+        });
+      }
+    }
+    return { resources };
+  }
+
+  async #readResource(uri, routeScope) {
+    const raw = String(uri ?? "").trim();
+    if (raw === "external-brain://kbs") {
+      const { kbs } = await this.#resolveVisibleScope({}, routeScope);
+      return {
+        contents: [
+          {
+            uri: raw,
+            mimeType: "application/json",
+            text: JSON.stringify(toJsonSafe(kbs), null, 2),
+          },
+        ],
+      };
+    }
+    const kbMatch = /^external-brain:\/\/kb\/([^/]+)\/index$/u.exec(raw);
+    if (kbMatch) {
+      const slug = decodeURIComponent(kbMatch[1]);
+      const kb = this.store.getKnowledgeBase(slug);
+      if (!kb) throw new Error(`Knowledge base '${slug}' not found`);
+      const docs = this.store.listDocuments(kb.id, { includeDisabled: false });
+      return {
+        contents: [{ uri: raw, mimeType: "text/markdown", text: renderKbCatalogMarkdown(kb, docs) }],
+      };
+    }
+    const roomMatch = /^external-brain:\/\/room\/([^/]+)\/catalog$/u.exec(raw);
+    if (roomMatch) {
+      const roomId = decodeURIComponent(roomMatch[1]).toLowerCase();
+      const kbs = this.store.getEffectiveKnowledgeBasesForRoom(roomId);
+      const chunks = kbs.map((kb) =>
+        renderKbCatalogMarkdown(kb, this.store.listDocuments(kb.id, { includeDisabled: false })),
+      );
+      return {
+        contents: [
+          {
+            uri: raw,
+            mimeType: "text/markdown",
+            text: chunks.join("\n\n---\n\n") || "# External Brain Catalog\n\n_No mounted knowledge bases._\n",
+          },
+        ],
+      };
+    }
+    throw new Error(`Unsupported resource URI: ${raw}`);
+  }
+}
