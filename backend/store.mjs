@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -22,9 +22,61 @@ import {
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const MAX_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2 MiB for plain-text preview/chunking
+export const MAX_STAGING_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB per task-staging draft file
+export const MAX_STAGING_ROOM_BYTES = 50 * 1024 * 1024; // 50 MiB per room task-staging quota
 export const MAX_DOCS_PER_KB = 2000;
 export const MAX_REVISIONS_PER_DOC = 20;
 export const MAX_SEARCH_GAPS = 200;
+
+const SAFE_STAGING_ROOM_RE = /^[a-z0-9._-]{1,120}$/iu;
+const TASK_STAGING_TAG = "task-staging";
+const TASK_STAGING_ZH_TAG = "临时协作";
+
+function normalizeStagingRoomId(roomId) {
+  const clean = String(roomId ?? "").trim().toLowerCase();
+  if (!clean || !SAFE_STAGING_ROOM_RE.test(clean) || clean === "." || clean === ".." || clean.includes("..")) {
+    throw new Error("Valid roomId is required for task staging");
+  }
+  return clean;
+}
+
+function normalizeStagingTaskShortId(raw) {
+  if (raw === null || raw === undefined || raw === "") return 0;
+  const cleaned = String(raw).trim().replace(/^#/u, "");
+  if (!cleaned || cleaned.toLowerCase() === "shared") return 0;
+  const n = Number(cleaned);
+  if (!Number.isInteger(n) || n <= 0 || n > 999999) {
+    throw new Error(`Invalid taskShortId: ${raw}`);
+  }
+  return n;
+}
+
+function sanitizeStagingFilename(fileName, title = "") {
+  const raw = String(fileName ?? "").trim();
+  if (raw && (raw.includes("/") || raw.includes("\\") || raw.includes(".."))) {
+    throw new Error("Staging fileName must be a plain file name without path separators or '..'");
+  }
+  let candidate = raw ? sanitizeFilename(raw) : "";
+  if (!candidate || candidate === "untitled") {
+    const slug = slugify(title || "draft", "draft");
+    candidate = `${slug}.md`;
+  }
+  if (!path.extname(candidate)) {
+    candidate = `${candidate}.md`;
+  }
+  return candidate.slice(0, 120);
+}
+
+export function extractTaskShortIdFromStagingDoc(doc) {
+  if (!doc) return 0;
+  const relMatch = /^task-(\d+)\//iu.exec(String(doc.relPath || ""));
+  if (relMatch) return Number(relMatch[1]) || 0;
+  for (const tag of doc.tags || []) {
+    const tagMatch = /^task-(\d+)$/iu.exec(String(tag || "").trim());
+    if (tagMatch) return Number(tagMatch[1]) || 0;
+  }
+  return 0;
+}
 
 /**
  * Extracts Obsidian / Basic-Memory style `[[target]]` or `[[target|alias]]` wikilinks from text.
@@ -372,6 +424,8 @@ export class KnowledgeBaseStore {
     this.dbPath = path.join(this.dataDir, "knowledge.sqlite");
     this.vaultDir = path.join(this.dataDir, "vault");
     this.indexesDir = path.join(this.dataDir, "indexes");
+    // Lazy-created per-room ephemeral task-board collaboration staging root (NEVER created during init())
+    this.stagingRootDir = path.join(this.dataDir, "staging", "task-board");
     this.mirrorIndexMarkdown = mirrorIndexMarkdown !== false;
     this.db = null;
   }
@@ -585,10 +639,11 @@ export class KnowledgeBaseStore {
       CREATE INDEX IF NOT EXISTS idx_folder_sources_kb ON folder_sources(kb_id);
     `);
 
-    // Smooth additive schema migrations for existing v1.0.0 / v1.1.0 databases
+    // Smooth additive schema migrations for existing v1.0.0 / v1.1.0 / v1.2.0 databases
     this.#ensureColumn("knowledge_bases", "agent_context", "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn("knowledge_bases", "keyword_weight", "REAL NOT NULL DEFAULT 0.45");
     this.#ensureColumn("knowledge_bases", "default_min_score", "REAL NOT NULL DEFAULT 0.05");
+    this.#ensureColumn("knowledge_bases", "is_staging", "INTEGER NOT NULL DEFAULT 0");
     this.#ensureColumn("documents", "version", "INTEGER NOT NULL DEFAULT 1");
     this.#ensureColumn("documents", "hit_count", "INTEGER NOT NULL DEFAULT 0");
     this.#ensureColumn("documents", "last_hit_at", "TEXT NOT NULL DEFAULT ''");
@@ -597,6 +652,7 @@ export class KnowledgeBaseStore {
     this.#ensureColumn("documents", "folder_source_id", "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn("documents", "rel_path", "TEXT NOT NULL DEFAULT ''");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_documents_folder_source ON documents(kb_id, folder_source_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_kb_staging_room ON knowledge_bases(is_staging, owner_room_id);");
   }
 
   #ensureColumn(table, column, definition) {
@@ -607,7 +663,9 @@ export class KnowledgeBaseStore {
   }
 
   #ensureDefaultKb() {
-    const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM knowledge_bases").get();
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM knowledge_bases WHERE is_staging = 0")
+      .get();
     if ((countRow?.cnt ?? 0) > 0) return;
     const now = new Date().toISOString();
     this.db
@@ -668,6 +726,7 @@ export class KnowledgeBaseStore {
       defaultMinScore: Number.isFinite(Number(row.default_min_score)) ? Number(row.default_min_score) : 0.05,
       scope: row.scope || "shared",
       ownerRoomId: row.owner_room_id || null,
+      isStaging: row.is_staging === 1,
       allowAgentWrite: row.allow_agent_write === 1,
       retrievalMode: row.retrieval_mode || "auto",
       embeddingProfileId: row.embedding_profile_id || null,
@@ -681,17 +740,25 @@ export class KnowledgeBaseStore {
         segmentCount: Number(segCount?.cnt || 0),
         boundRoomCount: Number(bindCount?.cnt || 0),
       },
-      indexDirPath: path.join(this.indexesDir, row.slug),
+      indexDirPath: row.is_staging === 1 ? "" : path.join(this.indexesDir, row.slug),
     };
   }
 
-  listKnowledgeBases() {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM knowledge_bases
-         ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'shared' THEN 1 ELSE 2 END, updated_at DESC`,
-      )
-      .all();
+  listKnowledgeBases({ includeStaging = false } = {}) {
+    const rows = includeStaging
+      ? this.db
+          .prepare(
+            `SELECT * FROM knowledge_bases
+             ORDER BY is_staging ASC, CASE scope WHEN 'global' THEN 0 WHEN 'shared' THEN 1 ELSE 2 END, updated_at DESC`,
+          )
+          .all()
+      : this.db
+          .prepare(
+            `SELECT * FROM knowledge_bases
+             WHERE is_staging = 0
+             ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'shared' THEN 1 ELSE 2 END, updated_at DESC`,
+          )
+          .all();
     return rows.map((r) => this.#mapKbRow(r));
   }
 
@@ -916,6 +983,7 @@ export class KnowledgeBaseStore {
     if (!cleanRoom) throw new Error("roomId is required");
     const kb = this.getKnowledgeBase(kbIdOrSlug);
     if (!kb) throw new Error("Knowledge base not found");
+    if (kb.isStaging) throw new Error("Staging knowledge base cannot be bound to rooms");
 
     const enabled = options.enabled === false ? 0 : 1;
     const priority = Math.max(1, Math.min(999, Number(options.priority) || 100));
@@ -1194,7 +1262,10 @@ export class KnowledgeBaseStore {
     );
   }
 
-  listDocuments(kbIdOrSlug, { query = "", tag = "", ext = "", status = "", includeDisabled = true } = {}) {
+  listDocuments(
+    kbIdOrSlug,
+    { query = "", tag = "", ext = "", status = "", includeDisabled = true, includeStaging = false } = {},
+  ) {
     let kbId = null;
     if (kbIdOrSlug) {
       const kb = this.getKnowledgeBase(kbIdOrSlug);
@@ -1206,6 +1277,8 @@ export class KnowledgeBaseStore {
     if (kbId) {
       where.push("kb_id = ?");
       args.push(kbId);
+    } else if (!includeStaging) {
+      where.push("kb_id IN (SELECT id FROM knowledge_bases WHERE is_staging = 0)");
     }
     if (!includeDisabled) {
       where.push("enabled = 1");
@@ -1545,23 +1618,31 @@ export class KnowledgeBaseStore {
       autoTitle = saved.titleHint;
       autoSummary = saved.summaryHint;
     } else if ((sourceType === "file_ref" || sourceType === "dir_ref") && filePath) {
-      const expanded = path.resolve(expandHomePath(filePath));
-      filePath = expanded;
-      try {
-        const inspected = await this.inspectLocalPath(expanded, {
-          extractOutline: input.autoExtractOutline !== false,
-        });
-        sourceType = inspected.sourceType;
-        ext = ext || inspected.ext;
-        mime = mime || inspected.mime;
-        fileSize = inspected.fileSize;
-        fileMtimeMs = inspected.fileMtimeMs;
-        autoOutline = inspected.outline;
-        autoTitle = inspected.titleHint;
-        autoSummary = inspected.summaryHint;
-      } catch {
-        // Allow creating a pointer index even if file is on an unmounted path or pending creation
-        ext = ext || path.extname(expanded).toLowerCase();
+      const expandedHome = expandHomePath(filePath);
+      if (path.isAbsolute(expandedHome)) {
+        const expanded = path.resolve(expandedHome);
+        filePath = expanded;
+        try {
+          const inspected = await this.inspectLocalPath(expanded, {
+            extractOutline: input.autoExtractOutline !== false,
+          });
+          sourceType = inspected.sourceType;
+          ext = ext || inspected.ext;
+          mime = mime || inspected.mime;
+          fileSize = inspected.fileSize;
+          fileMtimeMs = inspected.fileMtimeMs;
+          autoOutline = inspected.outline;
+          autoTitle = inspected.titleHint;
+          autoSummary = inspected.summaryHint;
+        } catch {
+          // Allow creating a pointer index even if file is on an unmounted path or pending creation
+          ext = ext || path.extname(expanded).toLowerCase();
+          mime = mime || guessMimeFromExt(ext);
+        }
+      } else {
+        // Keep repo-relative paths verbatim instead of resolving against the host process's cwd
+        filePath = expandedHome.replace(/\\/gu, "/");
+        ext = ext || path.extname(filePath).toLowerCase();
         mime = mime || guessMimeFromExt(ext);
       }
     } else if (sourceType === "url" && filePath) {
@@ -1793,7 +1874,7 @@ export class KnowledgeBaseStore {
         await unlink(abs).catch(() => {});
       }
     }
-    if (kb && this.mirrorIndexMarkdown) {
+    if (kb && !kb.isStaging && this.mirrorIndexMarkdown) {
       const cardPath = path.join(this.indexesDir, kb.slug, `${existing.shortId}.index.md`);
       await unlink(cardPath).catch(() => {});
       if (!skipCatalogMirror) {
@@ -2451,7 +2532,7 @@ export class KnowledgeBaseStore {
     const doc = this.getDocument(docId);
     if (!doc) return null;
     const kb = this.getKnowledgeBase(doc.kbId);
-    if (!kb) return null;
+    if (!kb || kb.isStaging) return null;
     const kbDir = path.join(this.indexesDir, kb.slug);
     const cardPath = path.join(kbDir, `${doc.shortId}.index.md`);
     await atomicWriteText(cardPath, renderDocIndexMarkdown(kb, doc));
@@ -2464,7 +2545,7 @@ export class KnowledgeBaseStore {
   async syncKbIndexMirror(kbId) {
     if (!this.mirrorIndexMarkdown) return null;
     const kb = this.getKnowledgeBase(kbId);
-    if (!kb) return null;
+    if (!kb || kb.isStaging) return null;
     const docs = this.listDocuments(kb.id);
     const kbDir = path.join(this.indexesDir, kb.slug);
     const indexPath = path.join(kbDir, "INDEX.md");
@@ -3368,5 +3449,588 @@ export class KnowledgeBaseStore {
       actor,
       ignoredCount,
     });
+  }
+
+  // -------------------- Group Task Board Ephemeral Staging Workspace (Lazy, Room-Isolated) --------------------
+
+  getTaskStagingDir(roomId) {
+    const cleanRoom = normalizeStagingRoomId(roomId);
+    const roomDir = path.resolve(this.stagingRootDir, cleanRoom);
+    if (!roomDir.startsWith(this.stagingRootDir + path.sep)) {
+      throw new Error("Invalid task staging room path");
+    }
+    return roomDir;
+  }
+
+  getTaskStagingKb(roomId) {
+    const clean = String(roomId ?? "").trim().toLowerCase();
+    if (!clean || !SAFE_STAGING_ROOM_RE.test(clean) || clean.includes("..")) return null;
+    const row = this.db
+      .prepare("SELECT * FROM knowledge_bases WHERE is_staging = 1 AND owner_room_id = ? LIMIT 1")
+      .get(clean);
+    return this.#mapKbRow(row);
+  }
+
+  listTaskStagingKbs() {
+    const rows = this.db
+      .prepare("SELECT * FROM knowledge_bases WHERE is_staging = 1 ORDER BY updated_at DESC")
+      .all();
+    return rows.map((r) => this.#mapKbRow(r));
+  }
+
+  ensureTaskStagingKb(roomId, { roomTitle = "" } = {}) {
+    const cleanRoom = normalizeStagingRoomId(roomId);
+    const existing = this.getTaskStagingKb(cleanRoom);
+    if (existing) return existing;
+
+    const baseSlug = `staging-${slugify(cleanRoom, "room")}`.slice(0, 48);
+    let slug = baseSlug;
+    let suffix = 2;
+    while (this.db.prepare("SELECT 1 FROM knowledge_bases WHERE lower(slug) = lower(?)").get(slug)) {
+      slug = `${baseSlug.slice(0, 40)}-${suffix}`;
+      suffix += 1;
+    }
+
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const cleanTitle = String(roomTitle ?? "").trim().slice(0, 48);
+    const name = cleanTitle ? `任务协作暂存区 · ${cleanTitle}` : `任务协作暂存区 (${cleanRoom.slice(0, 8)})`;
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_bases
+         (id, slug, name, description, agent_context, keyword_weight, default_min_score,
+          scope, owner_room_id, is_staging, allow_agent_write, retrieval_mode, embedding_profile_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '', 0.45, 0.05, 'room', ?, 1, 1, 'index', NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        slug,
+        name,
+        `群聊 ${cleanTitle || cleanRoom} 的任务看板临时协作暂存区（可随时转正至正式外脑或安全清理）。`,
+        cleanRoom,
+        now,
+        now,
+      );
+    return this.getKnowledgeBase(id);
+  }
+
+  getPromotedStagingDocIds() {
+    const rows = this.db
+      .prepare(
+        `SELECT notes FROM documents
+         WHERE kb_id IN (SELECT id FROM knowledge_bases WHERE is_staging = 0)
+           AND notes LIKE '%staging-origin:%'`,
+      )
+      .all();
+    const promoted = new Set();
+    for (const r of rows) {
+      const matches = String(r.notes || "").matchAll(/staging-origin:([a-z0-9-]+)/giu);
+      for (const m of matches) {
+        if (m[1]) promoted.add(m[1].toLowerCase());
+      }
+    }
+    return promoted;
+  }
+
+  getTaskStagingSummary({ roomId = null } = {}) {
+    if (roomId) {
+      const kb = this.getTaskStagingKb(roomId);
+      if (!kb) {
+        return {
+          stagingRootDir: this.stagingRootDir,
+          roomDir: (() => {
+            try {
+              return this.getTaskStagingDir(roomId);
+            } catch {
+              return "";
+            }
+          })(),
+          roomCount: 0,
+          fileCount: 0,
+          totalBytes: 0,
+        };
+      }
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS cnt, COALESCE(SUM(file_size), 0) AS bytes FROM documents WHERE kb_id = ?")
+        .get(kb.id);
+      return {
+        stagingRootDir: this.stagingRootDir,
+        roomDir: this.getTaskStagingDir(kb.ownerRoomId),
+        roomCount: Number(row?.cnt || 0) > 0 ? 1 : 0,
+        fileCount: Number(row?.cnt || 0),
+        totalBytes: Number(row?.bytes || 0),
+      };
+    }
+
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT d.kb_id) AS rooms,
+                COUNT(d.id) AS cnt,
+                COALESCE(SUM(d.file_size), 0) AS bytes
+         FROM documents d
+         JOIN knowledge_bases kb ON kb.id = d.kb_id
+         WHERE kb.is_staging = 1`,
+      )
+      .get();
+    return {
+      stagingRootDir: this.stagingRootDir,
+      roomCount: Number(row?.rooms || 0),
+      fileCount: Number(row?.cnt || 0),
+      totalBytes: Number(row?.bytes || 0),
+    };
+  }
+
+  async writeTaskStagingFile({
+    roomId,
+    roomTitle = "",
+    taskShortId = 0,
+    fileName = "",
+    title = "",
+    content = "",
+    append = false,
+    summary = "",
+    tags = [],
+    notes = "",
+    actor = "agent",
+  } = {}) {
+    const cleanRoom = normalizeStagingRoomId(roomId);
+    if (typeof content !== "string" || !content.trim()) {
+      throw new Error("Non-empty text content is required when writing to task staging");
+    }
+    const safeTaskId = normalizeStagingTaskShortId(taskShortId);
+    const bucket = safeTaskId > 0 ? `task-${safeTaskId}` : "shared";
+    const safeFile = sanitizeStagingFilename(fileName, title);
+    const relPath = `${bucket}/${safeFile}`;
+
+    const roomDir = this.getTaskStagingDir(cleanRoom);
+    const bucketDir = path.resolve(roomDir, bucket);
+    const absPath = path.resolve(bucketDir, safeFile);
+    if (
+      !bucketDir.startsWith(roomDir + path.sep) ||
+      !absPath.startsWith(bucketDir + path.sep) ||
+      !absPath.startsWith(this.stagingRootDir + path.sep)
+    ) {
+      throw new Error("Refused path traversal outside task staging directory");
+    }
+
+    const stagingKb = this.ensureTaskStagingKb(cleanRoom, { roomTitle });
+    const existingRow = this.db
+      .prepare("SELECT id FROM documents WHERE kb_id = ? AND (file_path = ? OR rel_path = ?) LIMIT 1")
+      .get(stagingKb.id, absPath, relPath);
+    const existingDoc = existingRow ? this.getDocument(existingRow.id) : null;
+
+    let finalContent = content;
+    if (append && existingDoc && existingDoc.filePath) {
+      try {
+        const prev = await readFile(existingDoc.filePath, "utf8");
+        if (prev) {
+          finalContent = prev.endsWith("\n") ? `${prev}\n${content}` : `${prev}\n\n${content}`;
+        }
+      } catch {
+        // File missing on disk; treat as fresh write
+      }
+    }
+
+    const nextBytes = Buffer.byteLength(finalContent, "utf8");
+    if (nextBytes > MAX_STAGING_FILE_BYTES) {
+      throw new Error(
+        `Task staging file exceeds limit (${Math.round(MAX_STAGING_FILE_BYTES / 1024 / 1024)} MiB)`,
+      );
+    }
+
+    const usedRow = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(file_size), 0) AS bytes FROM documents WHERE kb_id = ? AND id != ?",
+      )
+      .get(stagingKb.id, existingDoc?.id || "");
+    const usedOtherBytes = Number(usedRow?.bytes || 0);
+    if (usedOtherBytes + nextBytes > MAX_STAGING_ROOM_BYTES) {
+      throw new Error(
+        `Room task staging quota exceeded (${Math.round(MAX_STAGING_ROOM_BYTES / 1024 / 1024)} MiB). Please promote or cleanup old drafts first.`,
+      );
+    }
+
+    // Lazy physical creation with restrictive permissions (0o700 dirs, 0o600 files)
+    await mkdir(this.stagingRootDir, { recursive: true, mode: 0o700 });
+    await chmod(this.stagingRootDir, 0o700).catch(() => {});
+    await mkdir(roomDir, { recursive: true, mode: 0o700 });
+    await chmod(roomDir, 0o700).catch(() => {});
+    await mkdir(bucketDir, { recursive: true, mode: 0o700 });
+    await chmod(bucketDir, 0o700).catch(() => {});
+    await atomicWriteText(absPath, finalContent, 0o600);
+
+    const ext = path.extname(safeFile).toLowerCase();
+    const extracted = isPlainTextExtension(ext)
+      ? extractMarkdownOutline(finalContent)
+      : { titleHint: "", summaryHint: "", outline: [] };
+
+    const extraTags = normalizeStringArray(tags, { maxItems: 16, maxLen: 48 });
+    const mergedTags = normalizeStringArray(
+      [
+        TASK_STAGING_ZH_TAG,
+        TASK_STAGING_TAG,
+        ...(safeTaskId > 0 ? [`task-${safeTaskId}`] : []),
+        ...(existingDoc?.tags || []),
+        ...extraTags,
+      ],
+      { maxItems: 24, maxLen: 48 },
+    );
+
+    const resolvedTitle =
+      String(title ?? "").trim().slice(0, 160) ||
+      existingDoc?.title ||
+      extracted.titleHint ||
+      path.basename(safeFile, ext) ||
+      safeFile;
+    const resolvedSummary =
+      String(summary ?? "").trim().slice(0, 2000) ||
+      extracted.summaryHint ||
+      finalContent.replace(/\s+/gu, " ").trim().slice(0, 240);
+    const resolvedNotes =
+      notes !== undefined && String(notes).trim()
+        ? String(notes).trim().slice(0, 20_000)
+        : existingDoc?.notes || "";
+    const cleanActor = String(actor ?? "agent").trim().slice(0, 64) || "agent";
+
+    let savedDoc;
+    if (existingDoc) {
+      savedDoc = await this.updateDocumentIndex(existingDoc.id, {
+        title: resolvedTitle,
+        summary: resolvedSummary,
+        outline: extracted.outline.length ? extracted.outline : existingDoc.outline,
+        tags: mergedTags,
+        notes: resolvedNotes,
+        filePath: absPath,
+        refreshFileStat: true,
+        actor: cleanActor,
+        revisionNote: append ? "Appended task staging draft" : "Updated task staging draft",
+        skipCatalogMirror: true,
+      });
+    } else {
+      savedDoc = await this.createDocumentIndex({
+        kbId: stagingKb.id,
+        sourceType: "file_ref",
+        filePath: absPath,
+        title: resolvedTitle,
+        summary: resolvedSummary,
+        outline: extracted.outline,
+        tags: mergedTags,
+        notes: resolvedNotes,
+        relPath,
+        createdBy: cleanActor,
+        autoExtractOutline: false,
+        skipCatalogMirror: true,
+      });
+    }
+
+    if (isPlainTextExtension(ext)) {
+      await this.buildTextChunksForDocument(savedDoc.id, { customText: finalContent }).catch(() => {});
+    }
+    const freshDoc = this.getDocument(savedDoc.id, { includeSegments: false });
+
+    return {
+      action: existingDoc ? "updated" : "created",
+      roomId: cleanRoom,
+      taskShortId: safeTaskId,
+      bucket,
+      fileName: safeFile,
+      relPath,
+      stagingDir: roomDir,
+      filePath: absPath,
+      bytes: nextBytes,
+      document: freshDoc,
+    };
+  }
+
+  listTaskStagingItems({ roomId = "", taskShortId = null, query = "", limit = 100 } = {}) {
+    const cleanRoom = String(roomId ?? "").trim().toLowerCase();
+    const kbs = cleanRoom
+      ? [this.getTaskStagingKb(cleanRoom)].filter(Boolean)
+      : this.listTaskStagingKbs();
+    if (!kbs.length) return [];
+
+    const hasTaskFilter = taskShortId !== null && taskShortId !== undefined && taskShortId !== "";
+    const targetTaskId = hasTaskFilter ? normalizeStagingTaskShortId(taskShortId) : null;
+    const promotedIds = this.getPromotedStagingDocIds();
+
+    const items = [];
+    for (const kb of kbs) {
+      const ownerRoom = kb.ownerRoomId || "";
+      const stagingDir = ownerRoom
+        ? (() => {
+            try {
+              return this.getTaskStagingDir(ownerRoom);
+            } catch {
+              return "";
+            }
+          })()
+        : "";
+      const docs = this.listDocuments(kb.id, { query, includeDisabled: true });
+      for (const d of docs) {
+        const tid = extractTaskShortIdFromStagingDoc(d);
+        if (hasTaskFilter && tid !== targetTaskId) continue;
+        items.push({
+          docId: d.id,
+          shortId: d.shortId,
+          kbId: kb.id,
+          roomId: ownerRoom,
+          taskShortId: tid,
+          title: d.title,
+          fileName: path.basename(d.filePath || d.relPath || `${d.shortId}${d.ext || ".md"}`),
+          relPath: d.relPath || path.basename(d.filePath || ""),
+          filePath: d.filePath,
+          stagingDir,
+          ext: d.ext,
+          fileSize: d.fileSize,
+          summary: d.summary,
+          tags: d.tags,
+          notes: d.notes,
+          version: d.version,
+          createdBy: d.createdBy,
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt,
+          alreadyPromoted: promotedIds.has(d.id.toLowerCase()),
+        });
+      }
+    }
+
+    items.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    return items.slice(0, Math.min(200, Math.max(1, Number(limit) || 100)));
+  }
+
+  async promoteTaskStagingItems({
+    docIds = [],
+    roomId = "",
+    targetKbId = "",
+    tags = [],
+    resolveGapId = "",
+    removeStaging = false,
+    actor = "human",
+    roomTitleMap = null,
+  } = {}) {
+    const targetKb =
+      (targetKbId ? this.getKnowledgeBase(targetKbId) : null) || this.listKnowledgeBases()[0];
+    if (!targetKb || targetKb.isStaging) {
+      throw new Error("Target knowledge base must be a formal (non-staging) knowledge base");
+    }
+    const selectors = Array.isArray(docIds) ? docIds.map((s) => String(s || "").trim()).filter(Boolean) : [];
+    if (!selectors.length) {
+      throw new Error("Select at least one staging document to promote");
+    }
+
+    const cleanRoomLock = String(roomId ?? "").trim().toLowerCase();
+    const extraTags = normalizeStringArray(tags, { maxItems: 16, maxLen: 48 });
+    const promotedDocs = [];
+    const stagingIdsToRemove = [];
+
+    for (const sel of selectors) {
+      const src = this.getDocument(sel);
+      if (!src) throw new Error(`Staging document '${sel}' not found`);
+      const srcKb = this.getKnowledgeBase(src.kbId);
+      if (!srcKb || !srcKb.isStaging) {
+        throw new Error(`Document '${src.shortId}' is not a task staging item`);
+      }
+      if (cleanRoomLock && srcKb.ownerRoomId !== cleanRoomLock) {
+        throw new Error(`Staging document '${src.shortId}' belongs to another room`);
+      }
+
+      const ownerRoom = srcKb.ownerRoomId || "";
+      const roomTitle = roomTitleMap?.get(ownerRoom) || ownerRoom.slice(0, 8) || "群聊";
+      const taskShortId = extractTaskShortIdFromStagingDoc(src);
+      const origFileName = sanitizeFilename(
+        path.basename(src.filePath || src.relPath || `${src.shortId}${src.ext || ".md"}`),
+      );
+
+      let fileBuf = null;
+      if (src.filePath) {
+        try {
+          fileBuf = await readFile(src.filePath);
+        } catch {
+          fileBuf = null;
+        }
+      }
+
+      const cleanedSrcTags = (src.tags || []).filter((t) => {
+        const lower = String(t).trim().toLowerCase();
+        return lower !== TASK_STAGING_TAG && lower !== TASK_STAGING_ZH_TAG && lower !== "staging";
+      });
+      const promotedTags = normalizeStringArray(
+        [
+          "任务沉淀",
+          "from-task-staging",
+          ...(taskShortId > 0 ? [`task-${taskShortId}`] : []),
+          ...cleanedSrcTags,
+          ...extraTags,
+        ],
+        { maxItems: 24, maxLen: 48 },
+      );
+
+      const provenanceLines = [
+        taskShortId > 0
+          ? `来源任务：task-board:${ownerRoom}:#${taskShortId}（${roomTitle}）`
+          : `来源群聊：${roomTitle}（${ownerRoom}）`,
+        `暂存来源：staging-origin:${src.id} (${src.shortId})`,
+        src.notes ? `\n### 原始协作备注\n${src.notes}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const createPayload = {
+        kbId: targetKb.id,
+        title: src.title,
+        summary: src.summary,
+        outline: src.outline,
+        tags: promotedTags,
+        problems: taskShortId > 0 ? [src.title, `任务 #${taskShortId} ${src.title}`] : [src.title],
+        notes: provenanceLines,
+        createdBy: String(actor || "human").trim().slice(0, 64) || "human",
+      };
+
+      if (fileBuf !== null) {
+        // Real copy into formal vault/<targetKb.slug>/... so subsequent staging cleanup never breaks formal docs
+        createPayload.upload = {
+          fileName: origFileName,
+          base64Data: fileBuf.toString("base64"),
+        };
+      } else {
+        createPayload.sourceType = "note";
+      }
+
+      const created = await this.createDocumentIndex(createPayload);
+      promotedDocs.push(created);
+      if (removeStaging) {
+        stagingIdsToRemove.push(src.id);
+      }
+    }
+
+    if (resolveGapId && promotedDocs[0]) {
+      try {
+        this.updateSearchGapStatus(resolveGapId, {
+          status: "resolved",
+          resolvedDocId: promotedDocs[0].id,
+        });
+      } catch {
+        // ignore unknown gap id
+      }
+    }
+
+    let cleanupRes = { removedCount: 0, freedBytes: 0, removedDocIds: [] };
+    if (removeStaging && stagingIdsToRemove.length) {
+      cleanupRes = await this.cleanupTaskStaging({
+        roomId: cleanRoomLock || "",
+        docIds: stagingIdsToRemove,
+      });
+    }
+
+    return {
+      promotedCount: promotedDocs.length,
+      targetKbId: targetKb.id,
+      targetKbSlug: targetKb.slug,
+      targetKbName: targetKb.name,
+      removedStagingCount: cleanupRes.removedCount,
+      freedBytes: cleanupRes.freedBytes,
+      documents: promotedDocs,
+    };
+  }
+
+  async #pruneEmptyStagingDirs(startDirs = []) {
+    const visited = new Set();
+    for (const dir of startDirs) {
+      let cur = dir ? path.resolve(dir) : "";
+      while (cur && (cur === this.stagingRootDir || cur.startsWith(this.stagingRootDir + path.sep))) {
+        if (visited.has(cur)) break;
+        visited.add(cur);
+        try {
+          const entries = await readdir(cur);
+          if (entries.length > 0) break;
+          await rmdir(cur);
+        } catch {
+          break;
+        }
+        if (cur === this.stagingRootDir) break;
+        cur = path.dirname(cur);
+      }
+    }
+  }
+
+  async cleanupTaskStaging({
+    roomId = "",
+    docIds = [],
+    taskShortId = null,
+    completedTaskShortIds = [],
+    olderThanDays = null,
+    clearAll = false,
+  } = {}) {
+    const cleanDocIds = Array.isArray(docIds) ? docIds.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean) : [];
+    const hasTaskFilter = taskShortId !== null && taskShortId !== undefined && taskShortId !== "";
+    const targetTaskId = hasTaskFilter ? normalizeStagingTaskShortId(taskShortId) : null;
+    const completedSet = new Set(
+      (Array.isArray(completedTaskShortIds) ? completedTaskShortIds : [])
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n > 0),
+    );
+    const hasAgeFilter = Number.isFinite(Number(olderThanDays)) && Number(olderThanDays) > 0;
+
+    if (!cleanDocIds.length && !hasTaskFilter && !completedSet.size && !hasAgeFilter && !clearAll) {
+      throw new Error(
+        "Specify at least one cleanup filter: docIds, taskShortId, completedTaskShortIds, olderThanDays, or clearAll=true",
+      );
+    }
+
+    const cleanRoom = String(roomId ?? "").trim().toLowerCase();
+    const kbs = cleanRoom
+      ? [this.getTaskStagingKb(cleanRoom)].filter(Boolean)
+      : this.listTaskStagingKbs();
+    if (!kbs.length) {
+      return { removedCount: 0, freedBytes: 0, removedDocIds: [] };
+    }
+
+    const docIdSet = new Set(cleanDocIds);
+    const ageCutoffMs = hasAgeFilter ? Date.now() - Number(olderThanDays) * 86_400_000 : 0;
+    const toDelete = [];
+
+    for (const kb of kbs) {
+      const docs = this.listDocuments(kb.id, { includeDisabled: true });
+      for (const d of docs) {
+        const tid = extractTaskShortIdFromStagingDoc(d);
+        let matched = false;
+        if (clearAll) matched = true;
+        if (docIdSet.size && (docIdSet.has(d.id.toLowerCase()) || docIdSet.has(d.shortId.toLowerCase()))) {
+          matched = true;
+        }
+        if (hasTaskFilter && tid === targetTaskId) matched = true;
+        if (completedSet.size && tid > 0 && completedSet.has(tid)) matched = true;
+        if (hasAgeFilter && (Date.parse(d.updatedAt) || 0) <= ageCutoffMs) matched = true;
+        if (matched) toDelete.push(d);
+      }
+    }
+
+    let freedBytes = 0;
+    const removedDocIds = [];
+    const touchedDirs = new Set();
+
+    for (const d of toDelete) {
+      await this.deleteDocumentIndex(d.id, { skipCatalogMirror: true }).catch(() => {});
+      if (d.filePath) {
+        const abs = path.resolve(d.filePath);
+        // Hard safety guard: only ever unlink files strictly inside stagingRootDir
+        if (abs.startsWith(this.stagingRootDir + path.sep)) {
+          await unlink(abs).catch(() => {});
+          touchedDirs.add(path.dirname(abs));
+        }
+      }
+      freedBytes += Number(d.fileSize || 0);
+      removedDocIds.push(d.id);
+    }
+
+    if (touchedDirs.size > 0) {
+      await this.#pruneEmptyStagingDirs([...touchedDirs]);
+    }
+
+    return {
+      removedCount: removedDocIds.length,
+      freedBytes,
+      removedDocIds,
+    };
   }
 }

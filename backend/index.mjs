@@ -2,7 +2,11 @@ import { watch } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { TEXT_EXTENSIONS } from "./chunker.mjs";
-import { MCP_TOOL_DEFINITIONS, McpKnowledgeServer } from "./mcp-server.mjs";
+import {
+  MCP_TASK_STAGING_TOOL_DEFINITION,
+  MCP_TOOL_DEFINITIONS,
+  McpKnowledgeServer,
+} from "./mcp-server.mjs";
 import {
   buildAdaptiveKbNavCard,
   formatDocAsGroupMemoryLine,
@@ -25,6 +29,13 @@ import {
 import { SessionAssistManager } from "./session-assist.mjs";
 import { buildStdioBridgeScript } from "./stdio-bridge-template.mjs";
 import { atomicWriteText, KnowledgeBaseStore, toJsonSafe } from "./store.mjs";
+import {
+  buildTaskBoardGapFallbackPrompt,
+  buildTaskOriginMarker,
+  collectExistingKbTaskIndex,
+  TASK_STATUS_LABELS,
+  TaskBoardBridge,
+} from "./task-board-bridge.mjs";
 
 const DEFAULT_SETTINGS = {
   mcpEnabled: true,
@@ -72,7 +83,8 @@ export async function activate(ctx) {
   const hostDataDir = resolveHostDataDir(ctx.dataDir);
   const store = new KnowledgeBaseStore(ctx.dataDir);
   const groupMemoryBridge = new GroupMemoryBridge({ hostDataDir });
-  const mcp = new McpKnowledgeServer({ store, hostDataDir, groupMemoryBridge });
+  const taskBoardBridge = new TaskBoardBridge({ hostDataDir });
+  const mcp = new McpKnowledgeServer({ store, hostDataDir, groupMemoryBridge, taskBoardBridge });
   const assist = new SessionAssistManager({ dataDir: ctx.dataDir, codexHostDataDir: hostDataDir });
 
   const stdioBridgePath = path.join(ctx.dataDir, "mcp-stdio-bridge.mjs");
@@ -269,6 +281,26 @@ export async function activate(ctx) {
     const totalDocs = kbs.reduce((acc, k) => acc + (k.stats?.docCount || 0), 0);
     const totalEmbedded = kbs.reduce((acc, k) => acc + (k.stats?.embeddedCount || 0), 0);
     const memoryBridge = groupMemoryBridge.getStatus();
+    const taskBoardAvailable = taskBoardBridge.isAvailable();
+    const stagingOverview = taskBoardAvailable ? store.getTaskStagingSummary() : null;
+    const taskBoardStatus = taskBoardAvailable
+      ? {
+          ...taskBoardBridge.getStatus(collectExistingKbTaskIndex(store)),
+          stagingFileCount: stagingOverview?.fileCount || 0,
+          stagingBytes: stagingOverview?.totalBytes || 0,
+          stagingRoomCount: stagingOverview?.roomCount || 0,
+          stagingRootDir: stagingOverview?.stagingRootDir || "",
+        }
+      : {
+          ...taskBoardBridge.getStatus(),
+          stagingFileCount: 0,
+          stagingBytes: 0,
+          stagingRoomCount: 0,
+          stagingRootDir: "",
+        };
+    const activeToolDefs = taskBoardAvailable
+      ? [...MCP_TOOL_DEFINITIONS, MCP_TASK_STAGING_TOOL_DEFINITION]
+      : MCP_TOOL_DEFINITIONS;
     const folderSources = store.listFolderSources();
     const openGaps = store.listSearchGaps({ status: "open", limit: 30 }).map((g) => ({
       ...g,
@@ -304,6 +336,7 @@ export async function activate(ctx) {
       modelPresets: MODEL_PROVIDER_PRESETS,
       assist: assistInfo,
       memoryBridge,
+      taskBoardBridge: taskBoardStatus,
       mcp: mcp.getStatus(),
       settings: publicSettings(settings),
       openGaps,
@@ -322,7 +355,7 @@ export async function activate(ctx) {
         embeddedCount: totalEmbedded,
         openGapCount: openGaps.length,
       },
-      tools: MCP_TOOL_DEFINITIONS.map((t) => ({
+      tools: activeToolDefs.map((t) => ({
         name: t.name,
         description: t.description,
         readOnly: t.annotations?.readOnlyHint === true,
@@ -346,6 +379,48 @@ export async function activate(ctx) {
     const mountedKbs = roomId ? store.getEffectiveKnowledgeBasesForRoom(roomId) : allKbs;
     const defaultEmbedding = store.getDefaultModelProfile("embedding");
     const memoryBridge = groupMemoryBridge.getStatus();
+    const taskBoardAvailable = taskBoardBridge.isAvailable();
+    let taskBoard;
+    if (taskBoardAvailable) {
+      const tbSummary = taskBoardBridge.getRoomSummary(roomId || "", {
+        roomTitle: room?.title || "",
+        ...collectExistingKbTaskIndex(store),
+        limit: 4,
+      });
+      const stagingSummary = roomId ? store.getTaskStagingSummary({ roomId }) : null;
+      const roomBoard = roomId ? taskBoardBridge.readRoomBoard(roomId) : null;
+      const taskByShortId = new Map((roomBoard?.tasks || []).map((t) => [t.shortId, t]));
+      const stagingItems = roomId
+        ? store.listTaskStagingItems({ roomId, limit: 4 }).map((it) => {
+            const tk = it.taskShortId > 0 ? taskByShortId.get(it.taskShortId) : null;
+            return {
+              ...it,
+              taskStatus: tk?.status || "",
+              taskTitle: tk?.title || "",
+            };
+          })
+        : [];
+      taskBoard = {
+        ...tbSummary,
+        stagingDir: stagingSummary?.roomDir || "",
+        stagingFileCount: stagingSummary?.fileCount || 0,
+        stagingBytes: stagingSummary?.totalBytes || 0,
+        stagingItems,
+      };
+    } else {
+      taskBoard = {
+        available: false,
+        mcpRunning: false,
+        activeCount: 0,
+        doneCount: 0,
+        pendingDeliverableCount: 0,
+        pendingDeliverables: [],
+        stagingDir: "",
+        stagingFileCount: 0,
+        stagingBytes: 0,
+        stagingItems: [],
+      };
+    }
     const openGaps = store.listSearchGaps({ status: "open", roomId: roomId || null, limit: 8 }).map((g) => ({
       ...g,
       memoryClues: memoryBridge.available
@@ -363,6 +438,7 @@ export async function activate(ctx) {
       mountedKbIds: mountedKbs.map((k) => k.id),
       openGaps,
       memoryBridge,
+      taskBoard,
       mcp: mcp.getStatus(),
       settings: publicSettings(settings),
       stdioBridgePath,
@@ -648,14 +724,17 @@ export async function activate(ctx) {
       kbIds = store.getEffectiveKnowledgeBasesForRoom(p.roomId).map((k) => k.id);
     }
     let roomProjectPath = "";
+    let roomTitle = "";
     if (p.roomId) {
       const room = await getGroupRoom(hostDataDir, p.roomId).catch(() => null);
       roomProjectPath = room?.defaultCwd || "";
+      roomTitle = room?.title || "";
     }
     const result = await searchKnowledgeBases(store, {
       query: p.query || "",
       kbIds,
       roomId: p.roomId || "",
+      roomTitle,
       roomProjectPath,
       mode: p.mode || "auto",
       topK: p.topK || 6,
@@ -669,6 +748,9 @@ export async function activate(ctx) {
       trackHits: false,
       groupMemoryBridge,
       includeGroupMemory: p.includeGroupMemory !== false,
+      taskBoardBridge,
+      includeTaskBoard: p.includeTaskBoard !== false,
+      includeStaging: p.includeStaging !== false,
     });
     return toJsonSafe({
       ...result,
@@ -951,6 +1033,446 @@ export async function activate(ctx) {
       docCount: docs.length,
       ...projection,
     });
+  });
+
+  // Group Task Board Collaboration Bridge (Read-only boards + Optional safe MCP task dispatch)
+  registerHandler("taskBoard.status", async () => {
+    const avail = taskBoardBridge.isAvailable();
+    const idx = avail ? collectExistingKbTaskIndex(store) : undefined;
+    const staging = avail ? store.getTaskStagingSummary() : null;
+    return toJsonSafe({
+      ...taskBoardBridge.getStatus(idx),
+      stagingFileCount: staging?.fileCount || 0,
+      stagingBytes: staging?.totalBytes || 0,
+      stagingRoomCount: staging?.roomCount || 0,
+      stagingRootDir: staging?.stagingRootDir || "",
+    });
+  });
+
+  registerHandler("taskBoard.listDeliverables", async (params) => {
+    const p = params || {};
+    if (!taskBoardBridge.isAvailable()) {
+      return toJsonSafe({
+        status: taskBoardBridge.getStatus(),
+        rooms: [],
+        tasks: [],
+      });
+    }
+    const roomsRaw = await listGroupRooms(hostDataDir).catch(() => []);
+    const roomTitleMap = new Map(roomsRaw.map((r) => [r.roomId, r.title]));
+    const idx = collectExistingKbTaskIndex(store);
+    const status = taskBoardBridge.getStatus(idx);
+    const tasks = taskBoardBridge.listDeliverables({
+      roomId: p.roomId || "",
+      statusFilter: p.statusFilter || "deliverable",
+      query: p.query || "",
+      onlyUnpromoted: p.onlyUnpromoted === true,
+      roomTitleMap,
+      existingPaths: idx.existingPaths,
+      existingTaskKeys: idx.existingTaskKeys,
+      limit: p.limit || 80,
+    });
+    const boardRoomIds = [...new Set(taskBoardBridge.listAllBoards().map((b) => b.scopeId))];
+    const boardRooms = boardRoomIds.map((rid) => ({
+      roomId: rid,
+      title: roomTitleMap.get(rid) || rid.slice(0, 8),
+    }));
+    return toJsonSafe({ status, rooms: boardRooms, tasks });
+  });
+
+  registerHandler("taskBoard.promoteDeliverables", async (params) => {
+    const p = params || {};
+    const kb = store.getKnowledgeBase(p.kbId || p.kbSlug) || store.listKnowledgeBases()[0];
+    if (!kb) throw new Error("Target knowledge base not found");
+    const items = Array.isArray(p.items) ? p.items.filter((it) => it && (it.title || it.shortId)) : [];
+    if (!items.length) throw new Error("Select at least one task deliverable to promote");
+
+    const extraTags = Array.isArray(p.tags)
+      ? p.tags
+      : typeof p.tags === "string"
+        ? p.tags.split(/[,，]/u)
+        : [];
+    const cleanExtraTags = extraTags.map((s) => String(s || "").trim()).filter(Boolean);
+    const zhStatus = TASK_STATUS_LABELS["zh-CN"];
+    const idx = collectExistingKbTaskIndex(store);
+    const createdDocs = [];
+    let skippedCount = 0;
+
+    for (const item of items) {
+      const roomId = String(item.roomId || item.scopeId || "").trim().toLowerCase();
+      const shortId = Number(item.shortId) || 0;
+      const roomTitle = String(item.roomTitle || roomId.slice(0, 8) || "群聊").trim();
+      const taskTitle = String(item.title || `任务 #${shortId}`).trim();
+      const originMarker = shortId ? buildTaskOriginMarker(roomId || "unknown", shortId) : "";
+      const baseTags = [
+        "任务交付",
+        "from-task-board",
+        ...(shortId ? [`task-${shortId}`] : []),
+        ...cleanExtraTags,
+      ];
+      const artifacts = Array.isArray(item.artifacts) ? item.artifacts.filter((a) => a && a.path) : [];
+      const artifactDocsForTask = [];
+
+      // 1. Index each deliverable artifact as zero-copy file_ref / url card (skip duplicates)
+      for (const art of artifacts) {
+        const artPath = String(art.path || "").trim();
+        if (!artPath) continue;
+        const isUrl = /^https?:\/\//iu.test(artPath);
+        const normKey = isUrl
+          ? artPath.toLowerCase()
+          : path.isAbsolute(artPath)
+            ? path.resolve(artPath).replace(/\\/gu, "/").toLowerCase()
+            : artPath.replace(/\\/gu, "/").toLowerCase();
+        if (p.skipExisting !== false && idx.existingPaths.has(normKey)) {
+          skippedCount += 1;
+          continue;
+        }
+        const fileName = isUrl ? artPath : path.basename(artPath);
+        const cardTitle = art.label ? `${art.label}（#${shortId}）` : `${fileName}${shortId ? `（#${shortId}）` : ""}`;
+        const summary = [
+          `来自群聊「${roomTitle}」任务 #${shortId}「${taskTitle}」的交付产物`,
+          item.assignee ? `负责人：${item.assignee}` : "",
+          item.progressNote ? `进展：${item.progressNote}` : "",
+        ]
+          .filter(Boolean)
+          .join("；");
+        const notes = [
+          `来源任务：${originMarker}（${roomTitle} · ${zhStatus[item.status] || item.status || "已完成"}）`,
+          `任务标题：${taskTitle}`,
+          item.assignee ? `负责人：${item.assignee}` : "",
+          item.progressNote ? `进展说明：${item.progressNote}` : "",
+          item.detail ? `\n### 任务总结\n${String(item.detail).slice(0, 2000)}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const doc = await store.createDocumentIndex({
+          kbId: kb.id,
+          sourceType: isUrl ? "url" : "file_ref",
+          filePath: artPath,
+          title: cardTitle,
+          summary: summary.slice(0, 500),
+          problems: [taskTitle, `${taskTitle} 交付文档在哪里？`].filter(Boolean),
+          tags: baseTags,
+          notes,
+          createdBy: "task-board-promote",
+        });
+        idx.existingPaths.add(normKey);
+        artifactDocsForTask.push(doc);
+        createdDocs.push(doc);
+      }
+
+      // 2. Create a structured task summary note card when task has rich detail or no artifacts
+      const needSummaryNote =
+        (artifacts.length === 0 || (Boolean(item.detail && item.detail.trim().length >= 20) && p.includeTaskSummary !== false)) &&
+        !(p.skipExisting !== false && originMarker && idx.existingTaskKeys.has(originMarker));
+
+      if (needSummaryNote) {
+        const linkedArtifactsMd = artifactDocsForTask.length
+          ? [
+              "",
+              "### 关联交付产物索引卡",
+              ...artifactDocsForTask.map((ad) => `- [[${ad.shortId}]] ${ad.title}（\`${ad.filePath}\`）`),
+            ].join("\n")
+          : artifacts.length
+            ? [
+                "",
+                "### 关联交付产物路径",
+                ...artifacts.map((a) => `- ${a.label ? `${a.label}：` : ""}\`${a.path}\``),
+              ].join("\n")
+            : "";
+
+        const noteBody = [
+          `来源任务：${originMarker}（${roomTitle} · ${zhStatus[item.status] || item.status || "已完成"}）`,
+          item.assignee ? `负责人：${item.assignee}` : "",
+          item.progressNote ? `进展说明：${item.progressNote}` : "",
+          item.detail ? `\n### 任务详情与结论\n${String(item.detail).trim()}` : "",
+          linkedArtifactsMd,
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const summary = [
+          `群聊「${roomTitle}」任务 #${shortId} 交付沉淀：${taskTitle}`,
+          item.progressNote || (item.detail ? String(item.detail).replace(/\s+/gu, " ").slice(0, 180) : ""),
+        ]
+          .filter(Boolean)
+          .join(" — ")
+          .slice(0, 500);
+
+        const noteDoc = await store.createDocumentIndex({
+          kbId: kb.id,
+          sourceType: "note",
+          title: `[任务交付 #${shortId}] ${taskTitle}`,
+          summary,
+          outline: [
+            { title: "任务背景与结论", level: 1, hint: `#${shortId}` },
+            ...(artifacts.length ? [{ title: `交付产物 (${artifacts.length})`, level: 1, hint: "artifacts" }] : []),
+          ],
+          problems: [taskTitle, `${taskTitle} 的最终结论是什么？`],
+          tags: [...baseTags, "任务总结"],
+          notes: noteBody,
+          createdBy: "task-board-promote",
+        });
+        if (originMarker) idx.existingTaskKeys.add(originMarker);
+        createdDocs.push(noteDoc);
+      }
+    }
+
+    if (p.resolveGapId && createdDocs[0]) {
+      try {
+        store.updateSearchGapStatus(p.resolveGapId, { status: "resolved", resolvedDocId: createdDocs[0].id });
+      } catch {
+        // ignore
+      }
+    }
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      for (const d of createdDocs) {
+        await embedDocument(store, d.id).catch(() => {});
+      }
+    }
+
+    return toJsonSafe({
+      createdCount: createdDocs.length,
+      skippedCount,
+      documents: createdDocs.map((d) => store.getDocument(d.id)),
+    });
+  });
+
+  registerHandler("taskBoard.dispatchGap", async (params) => {
+    const p = params || {};
+    const gap = p.gapId
+      ? store.listSearchGaps({ status: "all", limit: 200 }).find((g) => g.id === p.gapId)
+      : null;
+    const query = String(p.query || gap?.query || "").trim();
+    if (!query) throw new Error("Knowledge gap query is required");
+
+    const roomsRaw = await listGroupRooms(hostDataDir).catch(() => []);
+    const targetRoomId = String(p.roomId || gap?.roomId || roomsRaw[0]?.roomId || "")
+      .trim()
+      .toLowerCase();
+    const targetRoom = roomsRaw.find((r) => r.roomId === targetRoomId) || null;
+    const kb = store.getKnowledgeBase(p.kbId) || store.listKnowledgeBases()[0] || null;
+    const missCount = Number(p.missCount ?? gap?.missCount ?? 1);
+    const memoryClues = groupMemoryBridge.isAvailable()
+      ? groupMemoryBridge.findCluesForGap({ query, roomId: targetRoomId, limit: 2 })
+      : [];
+
+    const fallbackPrompt = buildTaskBoardGapFallbackPrompt({
+      query,
+      missCount,
+      roomId: targetRoomId,
+      roomTitle: targetRoom?.title || "",
+      kbName: kb?.name || "",
+      gapId: gap?.id || p.gapId || "",
+      memoryClues,
+    });
+
+    const detailLines = [
+      `外脑知识库检索缺口自动派发任务：`,
+      `- 高频未命中问题：「${query}」（累计未命中 ${missCount} 次，最高分 ${Math.round(Number(gap?.bestScore || 0) * 100)}%）`,
+      ...(kb ? [`- 建议入库目标知识库：**${kb.name}** (\`/${kb.slug}\`)`] : []),
+      ...(memoryClues.length
+        ? [
+            `- 群记忆相关线索：`,
+            ...memoryClues.map((c) => `  - [${c.kind}] ${c.text.slice(0, 140)}`),
+          ]
+        : []),
+      `- 验收标准：补齐资料或梳理说明后，调用外脑 MCP \`kb_upsert_index(${gap?.id ? `..., resolveGapId: "${gap.id}"` : "..."})\` 写入外脑并关闭此缺口。`,
+    ];
+
+    const res = await taskBoardBridge.createTaskViaMcp({
+      roomId: targetRoomId,
+      roomTitle: targetRoom?.title || "",
+      title: `补齐外脑知识缺口：${query}`,
+      status: "todo",
+      priority: missCount >= 3 ? "high" : "normal",
+      progressNote: `来自外脑知识缺口雷达（未命中 ${missCount} 次）`,
+      detail: detailLines.join("\n"),
+      actor: "external-brain-kb",
+      fallbackPrompt,
+    });
+
+    return toJsonSafe({
+      ...res,
+      roomId: res.scopeId || targetRoomId,
+      roomTitle: targetRoom?.title || "",
+    });
+  });
+
+  // Group Task Board Ephemeral Staging Workspace RPCs (Lazy, Room-Isolated)
+  registerHandler("taskBoard.stagingList", async (params) => {
+    const p = params || {};
+    if (!taskBoardBridge.isAvailable()) {
+      return toJsonSafe({
+        available: false,
+        stagingRootDir: "",
+        stagingDir: "",
+        summary: { fileCount: 0, totalBytes: 0, roomCount: 0 },
+        rooms: [],
+        items: [],
+      });
+    }
+    const roomsRaw = await listGroupRooms(hostDataDir).catch(() => []);
+    const roomTitleMap = new Map(roomsRaw.map((r) => [r.roomId, r.title]));
+    const filterRoomId = String(p.roomId || "").trim().toLowerCase();
+    const rawItems = store.listTaskStagingItems({
+      roomId: filterRoomId,
+      taskShortId: p.taskShortId !== undefined && p.taskShortId !== "" ? p.taskShortId : null,
+      query: p.query || "",
+      limit: p.limit || 100,
+    });
+    const boardCache = new Map();
+    const items = rawItems.map((it) => {
+      if (it.roomId && !boardCache.has(it.roomId)) {
+        boardCache.set(it.roomId, taskBoardBridge.readRoomBoard(it.roomId));
+      }
+      const board = it.roomId ? boardCache.get(it.roomId) : null;
+      const tk = it.taskShortId > 0 ? board?.tasks?.find((t) => t.shortId === it.taskShortId) || null : null;
+      return {
+        ...it,
+        roomTitle: roomTitleMap.get(it.roomId) || it.roomId.slice(0, 8),
+        taskStatus: tk?.status || "",
+        taskTitle: tk?.title || "",
+        taskCompleted: tk?.status === "done" || tk?.status === "cancelled",
+      };
+    });
+
+    const stagingRoomIds = new Set([
+      ...taskBoardBridge.listAllBoards().map((b) => b.scopeId),
+      ...store.listTaskStagingKbs().map((kb) => kb.ownerRoomId).filter(Boolean),
+    ]);
+    const rooms = [...stagingRoomIds].map((rid) => ({
+      roomId: rid,
+      title: roomTitleMap.get(rid) || rid.slice(0, 8),
+    }));
+    const summary = store.getTaskStagingSummary({ roomId: filterRoomId || null });
+    const stagingDir = filterRoomId
+      ? (() => {
+          try {
+            return store.getTaskStagingDir(filterRoomId);
+          } catch {
+            return summary.stagingRootDir;
+          }
+        })()
+      : summary.stagingRootDir;
+
+    return toJsonSafe({
+      available: true,
+      stagingRootDir: summary.stagingRootDir,
+      stagingDir,
+      summary,
+      rooms,
+      items,
+    });
+  });
+
+  registerHandler("taskBoard.stagingWrite", async (params) => {
+    const p = params || {};
+    if (!taskBoardBridge.isAvailable()) {
+      throw new Error("Task staging workspace requires sibling group-task-board to be installed");
+    }
+    const roomsRaw = await listGroupRooms(hostDataDir).catch(() => []);
+    const targetRoomId = String(p.roomId || roomsRaw[0]?.roomId || "").trim().toLowerCase();
+    const targetRoom = roomsRaw.find((r) => r.roomId === targetRoomId) || null;
+    const written = await store.writeTaskStagingFile({
+      roomId: targetRoomId,
+      roomTitle: p.roomTitle || targetRoom?.title || "",
+      taskShortId: p.taskShortId ?? 0,
+      fileName: p.fileName || "",
+      title: p.title || "",
+      content: p.content,
+      append: p.append === true,
+      summary: p.summary || "",
+      tags: p.tags || [],
+      notes: p.notes || "",
+      actor: p.actor || "human",
+    });
+    return toJsonSafe(written);
+  });
+
+  registerHandler("taskBoard.stagingPromote", async (params) => {
+    const p = params || {};
+    const targetKb =
+      (p.kbId || p.kbSlug || p.targetKbId ? store.getKnowledgeBase(p.kbId || p.kbSlug || p.targetKbId) : null) ||
+      store.listKnowledgeBases()[0];
+    if (!targetKb || targetKb.isStaging) {
+      throw new Error("Target knowledge base must be a formal knowledge base");
+    }
+    const roomsRaw = await listGroupRooms(hostDataDir).catch(() => []);
+    const roomTitleMap = new Map(roomsRaw.map((r) => [r.roomId, r.title]));
+    const res = await store.promoteTaskStagingItems({
+      docIds: Array.isArray(p.docIds) ? p.docIds : p.docId ? [p.docId] : [],
+      roomId: p.roomId || "",
+      targetKbId: targetKb.id,
+      tags: p.tags || [],
+      resolveGapId: p.resolveGapId || "",
+      removeStaging: p.removeStaging === true,
+      actor: p.actor || "human",
+      roomTitleMap,
+    });
+    if (p.autoEmbed && store.getDefaultModelProfile("embedding")) {
+      for (const d of res.documents || []) {
+        await embedDocument(store, d.id).catch(() => {});
+      }
+    }
+    return toJsonSafe(res);
+  });
+
+  registerHandler("taskBoard.stagingCleanup", async (params) => {
+    const p = params || {};
+    if (!taskBoardBridge.isAvailable()) {
+      return toJsonSafe({ removedCount: 0, freedBytes: 0, removedDocIds: [] });
+    }
+    const filterRoomId = String(p.roomId || "").trim().toLowerCase();
+    let completedTaskShortIds = Array.isArray(p.completedTaskShortIds) ? p.completedTaskShortIds : [];
+    if (p.cleanupCompleted === true) {
+      const boards = filterRoomId
+        ? [taskBoardBridge.readRoomBoard(filterRoomId)].filter(Boolean)
+        : taskBoardBridge.listAllBoards();
+      const completed = [];
+      for (const b of boards) {
+        for (const tk of b.tasks || []) {
+          if (tk.status === "done" || tk.status === "cancelled") {
+            completed.push(tk.shortId);
+          }
+        }
+      }
+      if (!completed.length && !(p.docIds?.length || p.taskShortId !== undefined || p.olderThanDays || p.clearAll)) {
+        return toJsonSafe({ removedCount: 0, freedBytes: 0, removedDocIds: [] });
+      }
+      // Clean per room when no single roomId was locked so room A's #1 done doesn't touch room B's #1 active
+      if (!filterRoomId) {
+        let removedCount = 0;
+        let freedBytes = 0;
+        const removedDocIds = [];
+        for (const b of boards) {
+          const roomDoneIds = (b.tasks || [])
+            .filter((tk) => tk.status === "done" || tk.status === "cancelled")
+            .map((tk) => tk.shortId);
+          if (!roomDoneIds.length) continue;
+          const r = await store.cleanupTaskStaging({
+            roomId: b.scopeId,
+            completedTaskShortIds: roomDoneIds,
+          });
+          removedCount += r.removedCount;
+          freedBytes += r.freedBytes;
+          removedDocIds.push(...r.removedDocIds);
+        }
+        return toJsonSafe({ removedCount, freedBytes, removedDocIds });
+      }
+      completedTaskShortIds = completed;
+    }
+
+    const res = await store.cleanupTaskStaging({
+      roomId: filterRoomId,
+      docIds: Array.isArray(p.docIds) ? p.docIds : p.docId ? [p.docId] : [],
+      taskShortId: p.taskShortId !== undefined && p.taskShortId !== "" ? p.taskShortId : null,
+      completedTaskShortIds,
+      olderThanDays: p.olderThanDays ?? null,
+      clearAll: p.clearAll === true,
+    });
+    return toJsonSafe(res);
   });
 
   // Models (Optional Embedding & Rerank)

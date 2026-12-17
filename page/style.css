@@ -642,6 +642,11 @@
   gap: 10px;
 }
 
+.ekb-drawer-head .ekb-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .ekb-drawer-body {
   padding: 16px 18px;
   overflow-y: auto;
@@ -1053,6 +1058,60 @@
 
 .ekb-budget-fill.over {
   background: var(--ekb-red);
+}
+
+/* v1.3.0 Additions: Group Task Board Collaboration Styles */
+
+.ekb-task-hits-box {
+  border: 1px solid rgba(13, 148, 136, 0.36);
+  border-radius: var(--ekb-radius-sm);
+  background: var(--ekb-accent-soft);
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ekb-staging-hits-box {
+  border: 1.5px dashed rgba(217, 119, 6, 0.56);
+  border-radius: var(--ekb-radius-sm);
+  background: var(--ekb-amber-soft);
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ekb-staging-path-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+  border-radius: var(--ekb-radius-sm);
+  border: 1px dashed var(--ekb-border);
+  background: var(--ekb-surface-2);
+}
+
+.ekb-tb-artifacts {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ekb-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ekb-tb-art-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
 }
 
 .ekb-mem-item {

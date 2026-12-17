@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -20,6 +21,13 @@ import { McpKnowledgeServer } from "../backend/mcp-server.mjs";
 import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "../backend/retrieval.mjs";
 import { SessionAssistManager } from "../backend/session-assist.mjs";
 import { KnowledgeBaseStore } from "../backend/store.mjs";
+import {
+  GROUP_TASK_BOARD_MARKER_END,
+  GROUP_TASK_BOARD_MARKER_START,
+  TaskBoardBridge,
+  stripLeadingAt,
+} from "../backend/task-board-bridge.mjs";
+import { buildGroupBrainProtocol, buildMcpSnippets } from "../shared/format.mjs";
 
 async function createTempEnv() {
   const root = await mkdtemp(path.join(os.tmpdir(), "ekb-test-"));
@@ -1917,6 +1925,945 @@ test("v1.2.1 MCP Server security & shutdown: scoped kb_feedback/resources isolat
       await mcp.stop();
     }
     store.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Solo install without group-task-board degrades cleanly with zero overhead or UI/protocol drift", async () => {
+  const env = await createTempEnv();
+  try {
+    const roomId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await writeFile(
+      path.join(env.groupsDir, `${roomId}.json`),
+      JSON.stringify({ roomId, title: "单装验证群", members: [] }),
+    );
+
+    const handlers = new Map();
+    const dispose = await activate({
+      dataDir: env.extDataDir,
+      handle(method, fn) {
+        handlers.set(method, fn);
+      },
+      async readSettings() {
+        return { mcpEnabled: false, mcpPort: 45891, mcpToken: "", mirrorIndexMarkdown: true };
+      },
+      async writeSettings() {},
+    });
+
+    try {
+      const applied = await handlers.get("settings.apply")({
+        mcpEnabled: true,
+        mcpPort: 45891,
+        persist: false,
+      });
+      assert.equal(applied.mcp.running, true);
+      const ov = await handlers.get("overview.get")();
+      assert.equal(ov.taskBoardBridge.available, false);
+      assert.equal(ov.taskBoardBridge.mcpRunning, false);
+      assert.equal(ov.taskBoardBridge.pendingDeliverableCount, 0);
+      assert.equal(ov.taskBoardBridge.stagingFileCount, 0);
+      assert.equal(ov.tools.length, 9, "Solo mode must expose exactly 9 tools without kb_task_staging");
+      assert.ok(!ov.tools.some((t) => t.name === "kb_task_staging"));
+      assert.equal(
+        existsSync(path.join(env.extDataDir, "staging", "task-board")),
+        false,
+        "Solo mode must never create staging/task-board directory",
+      );
+
+      const resolved = await handlers.get("room.resolve")({ sessionId: roomId });
+      assert.equal(resolved.taskBoard.available, false);
+      assert.deepEqual(resolved.taskBoard.pendingDeliverables, []);
+      assert.deepEqual(resolved.taskBoard.stagingItems, []);
+
+      const stagingSolo = await handlers.get("taskBoard.stagingList")({ roomId });
+      assert.equal(stagingSolo.available, false);
+      assert.deepEqual(stagingSolo.items, []);
+
+      const deliv = await handlers.get("taskBoard.listDeliverables")({ roomId });
+      assert.equal(deliv.status.available, false);
+      assert.deepEqual(deliv.tasks, []);
+
+      // Create one doc & test search + MCP kb_search / kb_get_gaps without task board
+      const defaultKb = ov.kbs[0];
+      await handlers.get("doc.create")({
+        kbId: defaultKb.id,
+        sourceType: "note",
+        title: "单装支付规范",
+        summary: "说明聚合支付回调流程与超时重试间隔",
+        problems: ["支付回调超时怎么处理"],
+      });
+
+      const hitRes = await handlers.get("search.hitTest")({
+        query: "支付回调超时",
+        roomId,
+        includeTaskBoard: true,
+      });
+      assert.ok(hitRes.hits.length >= 1);
+      assert.deepEqual(hitRes.taskHits, []);
+      assert.ok(!hitRes.mcpPreviewText.includes("Related Group Task Board Context"));
+
+      // Verify MCP kb_search & kb_get_gaps output in solo mode
+      const mcpBase = `http://127.0.0.1:${ov.mcp.port}`;
+      const initRes = await fetch(`${mcpBase}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      }).then((r) => r.json());
+      assert.ok(!initRes.result.instructions.includes("group-task-board"));
+      assert.ok(!initRes.result.instructions.includes("kb_task_staging"));
+
+      const toolsSoloRes = await fetch(`${mcpBase}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list", params: {} }),
+      }).then((r) => r.json());
+      assert.equal(toolsSoloRes.result.tools.length, 9);
+      assert.ok(!toolsSoloRes.result.tools.some((t) => t.name === "kb_task_staging"));
+
+      const searchRpc = await fetch(`${mcpBase}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "kb_search", arguments: { query: "支付回调超时", roomId } },
+        }),
+      }).then((r) => r.json());
+      assert.deepEqual(searchRpc.result.structuredContent.taskHits, []);
+      assert.ok(!searchRpc.result.content[0].text.includes("Related Group Task Board Context"));
+
+      const gapsRpc = await fetch(`${mcpBase}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "kb_get_gaps", arguments: { roomId } },
+        }),
+      }).then((r) => r.json());
+      assert.equal(gapsRpc.result.structuredContent.taskBoardAvailable, false);
+      assert.ok(!gapsRpc.result.content[0].text.includes("group_task_create"));
+
+      // Protocol text stays unchanged in solo mode (no item 5)
+      const soloProto = buildGroupBrainProtocol({ roomId, roomTitle: "单装验证群", taskBoardAvailable: false });
+      assert.ok(!soloProto.includes("协同闭环"));
+      assert.ok(!soloProto.includes("group-task-board"));
+      const dualProto = buildGroupBrainProtocol({ roomId, roomTitle: "单装验证群", taskBoardAvailable: true });
+      assert.ok(dualProto.includes("协同闭环"));
+      assert.ok(dualProto.includes("group-task-board"));
+      const soloSnip = buildMcpSnippets({ url: `${mcpBase}/mcp`, roomId, taskBoardAvailable: false });
+      const dualSnip = buildMcpSnippets({ url: `${mcpBase}/mcp`, roomId, taskBoardAvailable: true });
+      assert.ok(!soloSnip.protocol.includes("group-task-board"));
+      assert.ok(dualSnip.protocol.includes("group-task-board"));
+    } finally {
+      await dispose();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Co-installed group-task-board: read-only deliverable promotion, wikilinks, dedupe, and zero file mutation", async () => {
+  const env = await createTempEnv();
+  try {
+    const roomId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    await writeFile(
+      path.join(env.groupsDir, `${roomId}.json`),
+      JSON.stringify({ roomId, title: "架构协同群", members: [] }),
+    );
+
+    const designMd = path.join(env.docsDir, "idempotency-design.md");
+    const reportPdf = path.join(env.docsDir, "load-test-report.pdf");
+    await writeFile(
+      designMd,
+      "# 幂等网关设计\n\n核心设计说明。\n\n## 1. 幂等键\n采用商户号加单号。\n\n## 2. 灾备切换\n30 秒无损切换。\n",
+    );
+    await writeFile(reportPdf, Buffer.from("%PDF-1.4\n% unparsed binary report\n%%EOF\n"));
+
+    const tbBoardsDir = path.join(env.hostDataDir, "host-extension-data", "group-task-board", "boards");
+    await mkdir(tbBoardsDir, { recursive: true });
+    const boardPath = path.join(tbBoardsDir, `${roomId}.json`);
+    const boardJson = JSON.stringify(
+      {
+        scopeId: roomId,
+        boardVersion: 7,
+        updatedAt: "2026-12-17T09:00:00.000Z",
+        tasks: [
+          {
+            id: "t-101",
+            shortId: 11,
+            title: "支付网关幂等与多活改造",
+            status: "done",
+            priority: "high",
+            assignee: "@架构师",
+            progressNote: "已交付设计稿与压测报告",
+            detail: "完整评审结论：采用组合幂等键，双活切流耗时小于 30 秒，压测 1500 QPS 零异常。",
+            artifacts: [
+              { path: designMd, label: "幂等设计文档", kind: "file" },
+              { path: reportPdf, label: "压测报告 PDF", kind: "file" },
+              { path: "docs/relative-spec.md", label: "相对路径规范", kind: "file" },
+              { path: "https://example.com/specs/gateway-v3", label: "在线接口规范", kind: "file" },
+            ],
+            createdAt: "2026-12-16T08:00:00.000Z",
+            updatedAt: "2026-12-17T09:00:00.000Z",
+            completedAt: "2026-12-17T09:00:00.000Z",
+          },
+          {
+            id: "t-102",
+            shortId: 12,
+            title: "已取消的旧任务",
+            status: "cancelled",
+            assignee: "开发",
+            detail: "不应该出现在可沉淀列表",
+            artifacts: [],
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    await writeFile(boardPath, boardJson);
+    const statBefore = await stat(boardPath);
+
+    const handlers = new Map();
+    const dispose = await activate({
+      dataDir: env.extDataDir,
+      handle(method, fn) {
+        handlers.set(method, fn);
+      },
+      async readSettings() {
+        return { mcpEnabled: false, mcpPort: 0, mcpToken: "", mirrorIndexMarkdown: true };
+      },
+      async writeSettings() {},
+    });
+
+    try {
+      const ov = await handlers.get("overview.get")();
+      assert.equal(ov.taskBoardBridge.available, true);
+      assert.equal(ov.taskBoardBridge.boardCount, 1);
+      assert.equal(ov.taskBoardBridge.doneTaskCount, 1);
+      assert.equal(ov.taskBoardBridge.pendingDeliverableCount, 1);
+
+      const listBefore = await handlers.get("taskBoard.listDeliverables")({ roomId, statusFilter: "deliverable" });
+      assert.equal(listBefore.tasks.length, 1);
+      const task11 = listBefore.tasks[0];
+      assert.equal(task11.shortId, 11);
+      assert.equal(task11.assignee, "架构师", "leading @ must be stripped");
+      assert.equal(task11.alreadyInKb, false);
+      assert.equal(task11.artifacts.length, 4);
+      assert.equal(task11.artifacts[0].existsLocal, true);
+      assert.equal(task11.artifacts[2].existsLocal, false);
+      assert.equal(task11.artifacts[3].isUrl, true);
+
+      // Promote deliverables into default KB
+      const promoteRes = await handlers.get("taskBoard.promoteDeliverables")({
+        kbId: ov.kbs[0].id,
+        items: [task11],
+        includeTaskSummary: true,
+      });
+      // 4 artifacts + 1 task summary note card = 5 docs
+      assert.equal(promoteRes.createdCount, 5);
+      assert.equal(promoteRes.skippedCount, 0);
+
+      const mdCard = promoteRes.documents.find((d) => d.filePath === designMd);
+      assert.ok(mdCard);
+      assert.equal(mdCard.sourceType, "file_ref");
+      assert.ok(mdCard.outline.length >= 2, "local markdown deliverable should auto-extract headings");
+
+      const pdfCard = promoteRes.documents.find((d) => d.filePath === reportPdf);
+      assert.ok(pdfCard);
+      assert.equal(pdfCard.sourceType, "file_ref");
+
+      const relCard = promoteRes.documents.find((d) => d.filePath === "docs/relative-spec.md");
+      assert.ok(relCard, "relative path deliverable should be preserved verbatim without joining cwd");
+
+      const urlCard = promoteRes.documents.find((d) => d.filePath === "https://example.com/specs/gateway-v3");
+      assert.ok(urlCard);
+      assert.equal(urlCard.sourceType, "url");
+
+      const summaryCard = promoteRes.documents.find((d) => d.sourceType === "note");
+      assert.ok(summaryCard);
+      assert.ok(summaryCard.notes.includes(`[[${mdCard.shortId}]]`), "summary card must wikilink artifact cards");
+      assert.ok(summaryCard.notes.includes(`[[${pdfCard.shortId}]]`));
+
+      // Re-list should mark task11 & all artifacts as alreadyInKb
+      const listAfter = await handlers.get("taskBoard.listDeliverables")({ roomId, statusFilter: "deliverable" });
+      assert.equal(listAfter.tasks[0].alreadyInKb, true);
+      assert.ok(listAfter.tasks[0].artifacts.every((a) => a.alreadyInKb));
+      assert.equal(listAfter.status.pendingDeliverableCount, 0);
+
+      // Promoting again must skip duplicates idempotently
+      const dupRes = await handlers.get("taskBoard.promoteDeliverables")({
+        kbId: ov.kbs[0].id,
+        items: [task11],
+        includeTaskSummary: true,
+      });
+      assert.equal(dupRes.createdCount, 0);
+      assert.equal(dupRes.skippedCount, 4);
+
+      // Strict read-only invariant: sibling board JSON bytes and mtime must remain untouched
+      const rawAfter = await readFile(boardPath, "utf8");
+      const statAfter = await stat(boardPath);
+      assert.equal(rawAfter, boardJson);
+      assert.equal(statAfter.mtimeMs, statBefore.mtimeMs);
+    } finally {
+      await dispose();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Joint retrieval recalls same-room task board context (@-free), enforces strict room isolation, and respects includeTaskBoard=false", async () => {
+  const env = await createTempEnv();
+  try {
+    const roomA = "11111111-aaaa-4aaa-8aaa-111111111111";
+    const roomB = "22222222-bbbb-4bbb-8bbb-222222222222";
+    const tbBoardsDir = path.join(env.hostDataDir, "host-extension-data", "group-task-board", "boards");
+    await mkdir(tbBoardsDir, { recursive: true });
+    await writeFile(
+      path.join(tbBoardsDir, `${roomA}.json`),
+      JSON.stringify({
+        scopeId: roomA,
+        boardVersion: 2,
+        updatedAt: "2026-12-17T10:00:00.000Z",
+        tasks: [
+          {
+            id: "ta-1",
+            shortId: 21,
+            title: "支付回调签名验签改造 @后端组",
+            status: "in_progress",
+            priority: "high",
+            assignee: "@审查官",
+            progressNote: "请 @运维 核对防重放时间窗口",
+            detail: "全面升级支付回调签名算法到 HMAC-SHA256",
+            artifacts: [{ path: "/tmp/callback-sig-v2.md", label: "验签方案", kind: "file" }],
+            updatedAt: "2026-12-17T10:00:00.000Z",
+          },
+        ],
+      }),
+    );
+    await writeFile(
+      path.join(tbBoardsDir, `${roomB}.json`),
+      JSON.stringify({
+        scopeId: roomB,
+        boardVersion: 1,
+        updatedAt: "2026-12-17T10:00:00.000Z",
+        tasks: [
+          {
+            id: "tb-1",
+            shortId: 99,
+            title: "支付回调签名B群机密任务",
+            status: "in_progress",
+            assignee: "@产品B",
+            progressNote: "仅B群可见的私密进度",
+            detail: "roomB-secret-task-content",
+            artifacts: [],
+            updatedAt: "2026-12-17T10:00:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = store.listKnowledgeBases()[0];
+    await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "note",
+      title: "支付回调历史文档",
+      summary: "介绍支付回调签名验签的基础接口字段",
+    });
+    const tbBridge = new TaskBoardBridge({ hostDataDir: env.hostDataDir });
+
+    // 1. Search in roomA gets roomA task hit, never roomB, and strips leading @ mentions
+    const resA = await searchKnowledgeBases(store, {
+      query: "支付回调签名",
+      roomId: roomA,
+      roomTitle: "核心研发群",
+      taskBoardBridge: tbBridge,
+    });
+    assert.equal(resA.taskHits.length, 1);
+    assert.equal(resA.taskHits[0].shortId, 21);
+    assert.equal(resA.taskHits[0].assignee, "审查官");
+    assert.ok(!resA.taskHits[0].title.includes("@后端组"));
+    assert.ok(!resA.taskHits[0].progressNote.includes("@运维"));
+
+    const mdA = formatSearchHitsMarkdown(resA);
+    assert.ok(mdA.includes("Related Group Task Board Context"));
+    assert.ok(mdA.includes("#21"));
+    assert.ok(!mdA.includes("roomB-secret-task-content"));
+    assert.ok(!mdA.includes("#99"));
+    assert.ok(!/(^|\s)@[\w\u4e00-\u9fff]/u.test(mdA), "rendered markdown must be strictly @-free");
+
+    // 2. Explicit opt-out via includeTaskBoard: false
+    const resNoTb = await searchKnowledgeBases(store, {
+      query: "支付回调签名",
+      roomId: roomA,
+      taskBoardBridge: tbBridge,
+      includeTaskBoard: false,
+    });
+    assert.deepEqual(resNoTb.taskHits, []);
+
+    // 3. No roomId -> never leaks any room's task board
+    const resGlobal = await searchKnowledgeBases(store, {
+      query: "支付回调签名",
+      taskBoardBridge: tbBridge,
+    });
+    assert.deepEqual(resGlobal.taskHits, []);
+
+    // 4. MCP kb_search integrates taskHits for roomA and isolates roomB
+    const mcp = new McpKnowledgeServer({ store, hostDataDir: env.hostDataDir, taskBoardBridge: tbBridge });
+    await mcp.start({ port: 0 });
+    try {
+      const baseUrl = `http://127.0.0.1:${mcp.getStatus().port}`;
+      const rpcA = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "kb_search", arguments: { query: "支付回调签名", roomId: roomA } },
+        }),
+      }).then((r) => r.json());
+      assert.equal(rpcA.result.structuredContent.taskHits.length, 1);
+      assert.equal(rpcA.result.structuredContent.taskHits[0].shortId, 21);
+      assert.ok(!rpcA.result.content[0].text.includes("roomB-secret-task-content"));
+    } finally {
+      await mcp.stop();
+    }
+
+    assert.equal(stripLeadingAt("@@架构师"), "架构师");
+    store.close();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Knowledge gap dispatch to group-task-board: live MCP creation + graceful degrade on 401 auth and offline", async () => {
+  const env = await createTempEnv();
+  try {
+    const roomId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    await writeFile(
+      path.join(env.groupsDir, `${roomId}.json`),
+      JSON.stringify({ roomId, title: "应急排障群", members: [] }),
+    );
+    const tbDir = path.join(env.hostDataDir, "host-extension-data", "group-task-board");
+    await mkdir(path.join(tbDir, "boards"), { recursive: true });
+    await writeFile(
+      path.join(tbDir, "boards", `${roomId}.json`),
+      JSON.stringify({ scopeId: roomId, boardVersion: 1, updatedAt: new Date().toISOString(), tasks: [] }),
+    );
+
+    let mockMode = "ok";
+    const capturedCalls = [];
+    const mockMcp = await startMockJsonServer((req, res, body) => {
+      if (mockMode === "auth401") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+      capturedCalls.push(body);
+      const args = body?.params?.arguments || {};
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            content: [{ type: "text", text: "created" }],
+            structuredContent: {
+              scopeId: args.roomId || roomId,
+              boardVersion: 2,
+              task: {
+                id: "tb-created-1",
+                shortId: 42,
+                title: args.title,
+                status: args.status,
+                priority: args.priority,
+              },
+            },
+          },
+        }),
+      );
+    });
+
+    const runtimeFile = path.join(tbDir, "mcp-runtime.json");
+    await writeFile(
+      runtimeFile,
+      JSON.stringify({
+        running: true,
+        url: `${mockMcp.url}/mcp`,
+        port: Number(new URL(mockMcp.url).port),
+        pid: process.pid,
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+
+    const handlers = new Map();
+    const dispose = await activate({
+      dataDir: env.extDataDir,
+      handle(method, fn) {
+        handlers.set(method, fn);
+      },
+      async readSettings() {
+        return { mcpEnabled: false, mcpPort: 0, mcpToken: "", mirrorIndexMarkdown: true };
+      },
+      async writeSettings() {},
+    });
+
+    try {
+      // Seed a real open gap
+      await handlers.get("search.hitTest")({
+        query: "数据库分库分表扩容操作步骤",
+        roomId,
+        recordGaps: true,
+      });
+      const ov = await handlers.get("overview.get")();
+      const gap = ov.openGaps.find((g) => g.query.includes("分库分表"));
+      assert.ok(gap);
+
+      // 1. Live MCP dispatch succeeds and sends strict schema-compliant fields
+      const okRes = await handlers.get("taskBoard.dispatchGap")({ gapId: gap.id, roomId });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.degraded, false);
+      assert.equal(okRes.shortId, 42);
+      assert.equal(capturedCalls.length, 1);
+      assert.equal(capturedCalls[0].params.name, "group_task_create");
+      assert.equal(capturedCalls[0].params.arguments.roomId, roomId);
+      assert.ok(capturedCalls[0].params.arguments.detail.includes(gap.id));
+
+      // 2. Bearer token protection (HTTP 401) -> graceful degrade with fallbackPrompt
+      mockMode = "auth401";
+      const authRes = await handlers.get("taskBoard.dispatchGap")({ gapId: gap.id, roomId });
+      assert.equal(authRes.ok, false);
+      assert.equal(authRes.degraded, true);
+      assert.equal(authRes.reason, "auth_required");
+      assert.ok(authRes.fallbackPrompt.includes("数据库分库分表扩容操作步骤"));
+      assert.ok(!/(^|\s)@[\w\u4e00-\u9fff]/u.test(authRes.fallbackPrompt));
+
+      // 3. Offline MCP (runtime running=false) -> graceful degrade with mcp_offline
+      await writeFile(runtimeFile, JSON.stringify({ running: false, url: null, port: null, pid: null }));
+      const offRes = await handlers.get("taskBoard.dispatchGap")({ gapId: gap.id, roomId });
+      assert.equal(offRes.ok, false);
+      assert.equal(offRes.degraded, true);
+      assert.equal(offRes.reason, "mcp_offline");
+      assert.ok(offRes.fallbackPrompt.includes("group-task-board"));
+    } finally {
+      await dispose();
+      await mockMcp.close();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Three-way Group Shared Memory coexistence: manual notes + group-memory + group-task-board + group-kb", () => {
+  const roomId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const manualHeader = "本群用于支付核心架构评审与线上排障。";
+  const gmBody = "### 群记忆\n- [纠错] 回调验签改用 HMAC-SHA256\n";
+  const gmHash = createHash("sha256").update(`group:${roomId}${gmBody}`).digest("hex");
+  const gmBlock = `<!-- group-memory:v1:3:${gmHash} -->\n${gmBody}<!-- group-memory:end -->`;
+  const tbBlock = [
+    GROUP_TASK_BOARD_MARKER_START,
+    "### 群聊任务看板规范",
+    "- 所有交付产物路径登记到任务看板，完成后同步沉淀入外脑",
+    GROUP_TASK_BOARD_MARKER_END,
+  ].join("\n");
+  const originalContent = `${manualHeader}\n\n${gmBlock}\n\n${tbBlock}`;
+
+  const kbs = [{ id: "kb1", name: "核心研发外脑", slug: "core-dev", stats: { docCount: 12 } }];
+  const topDocs = [
+    { shortId: "doc-aaa111", title: "支付网关接口规范 v2", sourceType: "file_ref" },
+    { shortId: "doc-bbb222", title: "支付多活目录总览", sourceType: "dir_ref" },
+  ];
+
+  // 1. Insert group-kb card alongside both sibling blocks
+  const inserted = buildAdaptiveKbNavCard({
+    roomId,
+    currentContent: originalContent,
+    mountedKbs: kbs,
+    topDocs,
+    openGapCount: 2,
+    locale: "zh-CN",
+    limit: 4096,
+  });
+  assert.equal(inserted.ok, true);
+  assert.equal(inserted.hasGroupMemorySection, true);
+  assert.equal(inserted.hasTaskBoardSection, true);
+  assert.ok(inserted.next.includes(manualHeader));
+  assert.ok(inserted.next.includes(gmBlock), "group-memory block must remain byte-for-byte intact");
+  assert.ok(inserted.next.includes(tbBlock), "group-task-board block must remain byte-for-byte intact");
+  assert.ok(inserted.next.includes("<!-- group-kb:v1:"));
+  assert.ok(inserted.next.includes("<!-- group-kb:end -->"));
+
+  // 2. Remove group-kb card -> restores manual + group-memory + group-task-board intact
+  const removed = projectKbNavCard({
+    roomId,
+    currentContent: inserted.next,
+    remove: true,
+    limit: 4096,
+  });
+  assert.equal(removed.ok, true);
+  assert.equal(removed.hasGroupMemorySection, true);
+  assert.equal(removed.hasTaskBoardSection, true);
+  assert.ok(!removed.next.includes("<!-- group-kb:"));
+  assert.ok(removed.next.includes(gmBlock));
+  assert.ok(removed.next.includes(tbBlock));
+  assert.ok(removed.next.includes(manualHeader));
+
+  // 3. Tight 1024-byte budget auto-downgrades group-kb level to compact/minimal without touching sibling sections
+  const paddedOriginal = `${manualHeader}\n${"补充团队长期约定说明。".repeat(12)}\n\n${gmBlock}\n\n${tbBlock}`;
+  const tightLimit = Math.max(1024, Buffer.byteLength(paddedOriginal, "utf8") + 320);
+  const tight = buildAdaptiveKbNavCard({
+    roomId,
+    currentContent: paddedOriginal,
+    mountedKbs: kbs,
+    topDocs,
+    openGapCount: 2,
+    locale: "zh-CN",
+    limit: tightLimit,
+  });
+  assert.equal(tight.ok, true);
+  assert.ok(
+    tight.compactLevel === "compact" || tight.compactLevel === "minimal",
+    `expected compact/minimal, got ${tight.compactLevel}`,
+  );
+  assert.ok(tight.bytes <= tightLimit);
+  assert.ok(tight.next.includes(gmBlock));
+  assert.ok(tight.next.includes(tbBlock));
+});
+
+test("v1.3.0 Task staging workspace: lazy creation, write/append, path guard, zero formal-KB pollution, stagingHits & cross-room isolation", async () => {
+  const env = await createTempEnv();
+  try {
+    const roomA = "11111111-1234-4111-8111-111111111111";
+    const roomB = "22222222-1234-4222-8222-222222222222";
+    await writeFile(
+      path.join(env.groupsDir, `${roomA}.json`),
+      JSON.stringify({ roomId: roomA, title: "架构协同群A", members: [] }),
+    );
+    await writeFile(
+      path.join(env.groupsDir, `${roomB}.json`),
+      JSON.stringify({ roomId: roomB, title: "产品评审群B", members: [] }),
+    );
+
+    const tbBoardsDir = path.join(env.hostDataDir, "host-extension-data", "group-task-board", "boards");
+    await mkdir(tbBoardsDir, { recursive: true });
+    await writeFile(
+      path.join(tbBoardsDir, `${roomA}.json`),
+      JSON.stringify({
+        scopeId: roomA,
+        boardVersion: 1,
+        updatedAt: new Date().toISOString(),
+        tasks: [{ id: "ta-12", shortId: 12, title: "回调签名灰度", status: "in_progress", artifacts: [] }],
+      }),
+    );
+    await writeFile(
+      path.join(tbBoardsDir, `${roomB}.json`),
+      JSON.stringify({
+        scopeId: roomB,
+        boardVersion: 1,
+        updatedAt: new Date().toISOString(),
+        tasks: [{ id: "tb-1", shortId: 1, title: "产品排期", status: "in_progress", artifacts: [] }],
+      }),
+    );
+
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const tbBridge = new TaskBoardBridge({ hostDataDir: env.hostDataDir });
+    const formalKb = store.listKnowledgeBases()[0];
+    const mcp = new McpKnowledgeServer({ store, hostDataDir: env.hostDataDir, taskBoardBridge: tbBridge });
+    await mcp.start({ port: 0 });
+
+    const callRpc = async (endpoint, method, params = {}) =>
+      fetch(`http://127.0.0.1:${mcp.getStatus().port}${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }).then((r) => r.json());
+
+    try {
+      // 1. Dynamic tool exposure: 10 tools on global & room endpoints, 9 tools on single-KB endpoint
+      const globalTools = (await callRpc("/mcp", "tools/list")).result.tools;
+      const roomATools = (await callRpc(`/mcp/room/${roomA}`, "tools/list")).result.tools;
+      const kbTools = (await callRpc(`/mcp/kb/${formalKb.slug}`, "tools/list")).result.tools;
+      assert.equal(globalTools.length, 10);
+      assert.ok(globalTools.some((t) => t.name === "kb_task_staging"));
+      assert.equal(roomATools.length, 10);
+      assert.ok(roomATools.some((t) => t.name === "kb_task_staging"));
+      assert.equal(kbTools.length, 9, "Single-KB endpoint must not expose kb_task_staging");
+      assert.ok(!kbTools.some((t) => t.name === "kb_task_staging"));
+
+      // 2. Lazy info query must NOT create staging dir on disk
+      const infoBefore = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_task_staging",
+        arguments: { action: "info" },
+      });
+      assert.equal(infoBefore.result.isError, undefined);
+      assert.equal(infoBefore.result.structuredContent.fileCount, 0);
+      assert.equal(infoBefore.result.structuredContent.totalBytes, 0);
+      assert.ok(infoBefore.result.structuredContent.stagingDir.includes(roomA));
+      assert.equal(existsSync(store.stagingRootDir), false, "staging root must stay absent before first write");
+
+      // 3. Path traversal filenames must be rejected
+      for (const badName of ["../escape.md", "sub/nested.md", "..\\win.md"]) {
+        const badRes = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+          name: "kb_task_staging",
+          arguments: { action: "write", taskShortId: 12, fileName: badName, content: "evil" },
+        });
+        assert.equal(badRes.result.isError, true, `Should reject traversal fileName=${badName}`);
+      }
+      assert.equal(existsSync(store.stagingRootDir), false);
+
+      // 4. Write & append staging draft in roomA
+      const writeRes = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_task_staging",
+        arguments: {
+          action: "write",
+          taskShortId: 12,
+          fileName: "rollout-plan.md",
+          title: "回调签名阶梯灰度方案",
+          content: "# 回调签名阶梯灰度方案\n\n第一阶段先放量 10% 白名单商户。\n",
+        },
+      });
+      assert.equal(writeRes.result.isError, undefined);
+      const written = writeRes.result.structuredContent;
+      assert.equal(written.action, "created");
+      assert.equal(written.taskShortId, 12);
+      assert.ok(existsSync(written.filePath));
+      if (process.platform !== "win32") {
+        const fileMode = (await stat(written.filePath)).mode & 0o777;
+        assert.equal(fileMode, 0o600, "Staging file should be written with 0o600 permissions");
+      }
+
+      const tailMarker = "独有尾部压测暗号-ZETA-9081";
+      const appendRes = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_task_staging",
+        arguments: {
+          action: "write",
+          taskShortId: 12,
+          fileName: "rollout-plan.md",
+          content: `${"中间补充压测日志记录。\n".repeat(40)}\n## 尾段验收指标\n${tailMarker}：异常拒绝率需低于 0.05%。\n`,
+          append: true,
+        },
+      });
+      assert.equal(appendRes.result.structuredContent.action, "updated");
+      const stagingDocId = appendRes.result.structuredContent.document.id;
+
+      // 5. Zero formal-KB pollution: formal KB list, global doc list, and indexes/ mirror exclude staging
+      assert.equal(store.listKnowledgeBases().length, 1);
+      assert.equal(store.listKnowledgeBases().some((k) => k.isStaging), false);
+      assert.equal(store.listDocuments(null).some((d) => d.id === stagingDocId), false);
+      assert.equal(existsSync(path.join(store.indexesDir, `task-staging-${roomA.slice(0, 8)}`)), false);
+
+      // 6. Room-isolated search recalls tail segment in stagingHits without polluting formal hits or suppressing gaps
+      const searchA = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_search",
+        arguments: { query: tailMarker, includeStaging: true },
+      });
+      assert.equal(searchA.result.structuredContent.hits.length, 0);
+      assert.equal(searchA.result.structuredContent.stagingHits.length, 1);
+      assert.equal(searchA.result.structuredContent.stagingHits[0].docId, stagingDocId);
+      assert.equal(searchA.result.structuredContent.gapRecorded, true, "Staging hit must not suppress formal gap radar");
+      assert.ok(searchA.result.content[0].text.includes("Group Task Staging Workspace (WIP · Ephemeral)"));
+      assert.ok(searchA.result.content[0].text.includes("WIP · #12"));
+
+      // Opt-out includeStaging: false
+      const searchANoStaging = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_search",
+        arguments: { query: tailMarker, includeStaging: false },
+      });
+      assert.equal(searchANoStaging.result.structuredContent.stagingHits.length, 0);
+
+      // 7. Strict cross-room isolation: roomB cannot search, read, get, batch-get, or touch roomA staging docs
+      const searchB = await callRpc(`/mcp/room/${roomB}`, "tools/call", {
+        name: "kb_search",
+        arguments: { query: tailMarker, includeStaging: true },
+      });
+      assert.equal(searchB.result.structuredContent.stagingHits.length, 0);
+
+      const readB = await callRpc(`/mcp/room/${roomB}`, "tools/call", {
+        name: "kb_read_content",
+        arguments: { doc: stagingDocId },
+      });
+      assert.equal(readB.result.isError, true, "roomB must not read roomA staging content");
+      assert.match(readB.result.content[0].text, /outside|scope|denied/iu);
+
+      const getB = await callRpc(`/mcp/room/${roomB}`, "tools/call", {
+        name: "kb_get_doc_index",
+        arguments: { doc: stagingDocId },
+      });
+      assert.equal(getB.result.isError, true, "roomB must not inspect roomA staging card");
+      assert.match(getB.result.content[0].text, /outside|scope|denied/iu);
+
+      const batchB = await callRpc(`/mcp/room/${roomB}`, "tools/call", {
+        name: "kb_batch_get",
+        arguments: { docs: [stagingDocId] },
+      });
+      assert.equal(batchB.result.structuredContent.count, 0);
+      assert.equal(batchB.result.structuredContent.items.length, 0);
+      assert.ok(batchB.result.structuredContent.missing.some((m) => m.includes(stagingDocId)));
+
+      const crossWriteB = await callRpc(`/mcp/room/${roomB}`, "tools/call", {
+        name: "kb_task_staging",
+        arguments: { action: "list", roomId: roomA },
+      });
+      assert.equal(crossWriteB.result.isError, true, "Scoped roomB endpoint must reject cross-room roomId override");
+
+      // Same-room read succeeds
+      const readA = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_read_content",
+        arguments: { doc: stagingDocId, maxLines: 20 },
+      });
+      assert.equal(readA.result.isError, undefined);
+      assert.ok(readA.result.content[0].text.includes("回调签名阶梯灰度方案"));
+
+      // kb_upsert_index must refuse directly mutating staging cards
+      const upsertStaging = await callRpc(`/mcp/room/${roomA}`, "tools/call", {
+        name: "kb_upsert_index",
+        arguments: { doc: stagingDocId, title: "非法篡改暂存卡" },
+      });
+      assert.equal(upsertStaging.result.isError, true);
+    } finally {
+      await mcp.stop();
+      store.close();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("v1.3.0 Task staging lifecycle: real-copy promote into formal vault/, resolveGapId, per-room cleanupCompleted safety & empty dir prune", async () => {
+  const env = await createTempEnv();
+  try {
+    const roomA = "aaaaaaaa-2222-4111-8111-aaaaaaaaaaaa";
+    const roomB = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+    await writeFile(
+      path.join(env.groupsDir, `${roomA}.json`),
+      JSON.stringify({ roomId: roomA, title: "架构群A", members: [] }),
+    );
+    await writeFile(
+      path.join(env.groupsDir, `${roomB}.json`),
+      JSON.stringify({ roomId: roomB, title: "数据群B", members: [] }),
+    );
+
+    const tbBoardsDir = path.join(env.hostDataDir, "host-extension-data", "group-task-board", "boards");
+    await mkdir(tbBoardsDir, { recursive: true });
+    // Both roomA and roomB have task #1, but roomA #1 is done while roomB #1 is still in_progress
+    await writeFile(
+      path.join(tbBoardsDir, `${roomA}.json`),
+      JSON.stringify({
+        scopeId: roomA,
+        boardVersion: 2,
+        updatedAt: new Date().toISOString(),
+        tasks: [{ id: "ra-1", shortId: 1, title: "双活容灾架构定稿", status: "done", artifacts: [] }],
+      }),
+    );
+    await writeFile(
+      path.join(tbBoardsDir, `${roomB}.json`),
+      JSON.stringify({
+        scopeId: roomB,
+        boardVersion: 2,
+        updatedAt: new Date().toISOString(),
+        tasks: [{ id: "rb-1", shortId: 1, title: "数据仓库离线调度设计", status: "in_progress", artifacts: [] }],
+      }),
+    );
+
+    const handlers = new Map();
+    const dispose = await activate({
+      dataDir: env.extDataDir,
+      handle(method, fn) {
+        handlers.set(method, fn);
+      },
+      async readSettings() {
+        return { mcpEnabled: false, mcpPort: 0, mcpToken: "", mirrorIndexMarkdown: true };
+      },
+      async writeSettings() {},
+    });
+
+    try {
+      const ov0 = await handlers.get("overview.get")();
+      const formalKb = ov0.kbs[0];
+      assert.equal(ov0.tools.length, 10);
+      assert.ok(ov0.tools.some((t) => t.name === "kb_task_staging"));
+
+      // Record an open gap to verify resolveGapId on promote
+      await handlers.get("search.hitTest")({
+        query: "双活容灾架构定稿切流方案",
+        roomId: roomA,
+        recordGaps: true,
+      });
+      const openGap = (await handlers.get("gaps.list")({ status: "open" })).gaps[0];
+      assert.ok(openGap);
+
+      // Write staging files in roomA #1 (done) and roomB #1 (in_progress)
+      const draftA = await handlers.get("taskBoard.stagingWrite")({
+        roomId: roomA,
+        taskShortId: 1,
+        fileName: "failover-final.md",
+        title: "双活容灾切流定稿",
+        content: "# 双活容灾切流定稿\n\n核心结论：跨区切流耗时 24 秒，零数据丢失。\n",
+        notes: "已完成评审，准备转正",
+      });
+      const draftB = await handlers.get("taskBoard.stagingWrite")({
+        roomId: roomB,
+        taskShortId: 1,
+        fileName: "dw-wip.md",
+        title: "数仓调度草稿",
+        content: "# 数仓调度草稿\n\n仍在编写 DAG 依赖。\n",
+      });
+      assert.ok(existsSync(draftA.filePath));
+      assert.ok(existsSync(draftB.filePath));
+
+      // Promote draftA into formal KB (must copy into formal vault/<slug>/... and resolve gap)
+      const promoteRes = await handlers.get("taskBoard.stagingPromote")({
+        docIds: [draftA.document.id],
+        kbId: formalKb.id,
+        tags: ["双活定稿"],
+        resolveGapId: openGap.id,
+        removeStaging: false,
+      });
+      assert.equal(promoteRes.promotedCount, 1);
+      const formalDoc = promoteRes.documents[0];
+      assert.equal(formalDoc.sourceType, "vault_file");
+      assert.ok(formalDoc.filePath.includes(path.join("vault", formalKb.slug)));
+      assert.notEqual(formalDoc.filePath, draftA.filePath, "Promoted doc must be an independent copy in formal vault/");
+      assert.ok(!formalDoc.tags.includes("task-staging"), "Temporary staging tag must be stripped");
+      assert.ok(formalDoc.notes.includes(`staging-origin:${draftA.document.id}`));
+      assert.ok(formalDoc.notes.includes(`task-board:${roomA}:#1`));
+
+      // Gap must be resolved
+      const remainingOpenGaps = (await handlers.get("gaps.list")({ status: "open" })).gaps;
+      assert.equal(remainingOpenGaps.some((g) => g.id === openGap.id), false);
+
+      // Staging list should mark draftA as alreadyPromoted=true
+      const listedBeforeCleanup = await handlers.get("taskBoard.stagingList")({});
+      const itemA = listedBeforeCleanup.items.find((i) => i.docId === draftA.document.id);
+      const itemB = listedBeforeCleanup.items.find((i) => i.docId === draftB.document.id);
+      assert.equal(itemA.alreadyPromoted, true);
+      assert.equal(itemA.taskCompleted, true);
+      assert.equal(itemB.alreadyPromoted, false);
+      assert.equal(itemB.taskCompleted, false);
+
+      // Global cleanupCompleted=true must remove roomA #1 (done), prune roomA empty dir, and NEVER touch roomB #1 (in_progress)!
+      const cleanRes = await handlers.get("taskBoard.stagingCleanup")({ cleanupCompleted: true });
+      assert.equal(cleanRes.removedCount, 1);
+      assert.deepEqual(cleanRes.removedDocIds, [draftA.document.id]);
+      assert.equal(existsSync(draftA.filePath), false, "roomA staging file must be deleted");
+      assert.equal(existsSync(draftA.stagingDir), false, "roomA empty staging dir must be pruned");
+      assert.equal(existsSync(draftB.filePath), true, "roomB in-progress #1 staging file must remain intact!");
+
+      // Critical safety check: promoted formal document in vault/ must remain 100% readable after staging cleanup
+      assert.equal(existsSync(formalDoc.filePath), true);
+      const formalContent = await handlers.get("doc.readContent")({ docId: formalDoc.id, maxLines: 20 });
+      assert.equal(formalContent.readableAsText, true);
+      assert.ok(formalContent.content.includes("跨区切流耗时 24 秒"));
+    } finally {
+      await dispose();
+    }
   } finally {
     await env.cleanup();
   }

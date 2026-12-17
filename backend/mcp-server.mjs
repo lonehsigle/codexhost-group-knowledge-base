@@ -3,7 +3,12 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "./retrieval.mjs";
 import { findGroupRoomByThreadId, getGroupRoom, listGroupRooms } from "./rooms.mjs";
-import { renderKbCatalogMarkdown, toJsonSafe } from "./store.mjs";
+import {
+  MAX_STAGING_FILE_BYTES,
+  MAX_STAGING_ROOM_BYTES,
+  renderKbCatalogMarkdown,
+  toJsonSafe,
+} from "./store.mjs";
 
 function loadManifestVersion() {
   try {
@@ -96,6 +101,16 @@ export const MCP_TOOL_DEFINITIONS = [
           type: "boolean",
           description:
             "Also recall matching entries and latest rules/corrections from the sibling group-memory library if installed (default true).",
+        },
+        includeTaskBoard: {
+          type: "boolean",
+          description:
+            "When roomId/threadId is provided and the sibling group-task-board extension is installed, also include matching live tasks & deliverable paths from this room's task board (default true).",
+        },
+        includeStaging: {
+          type: "boolean",
+          description:
+            "When roomId/threadId is provided and the sibling group-task-board extension is installed, also search this room's ephemeral task-staging drafts in a separate stagingHits section (default true).",
         },
         topK: { type: "integer", minimum: 1, maximum: 20, description: "Max hits to return (default 6)." },
       },
@@ -302,6 +317,95 @@ export const MCP_TOOL_DEFINITIONS = [
   },
 ];
 
+/**
+ * Dynamically exposed ONLY when sibling `group-task-board` is installed.
+ * Provides a lazy, per-room isolated ephemeral staging workspace so multi-agent
+ * task handovers and long WIP drafts can be written, shared, promoted to formal
+ * External Brain vaults, and cleaned up without polluting long-term knowledge bases.
+ */
+export const MCP_TASK_STAGING_TOOL_DEFINITION = {
+  name: "kb_task_staging",
+  description:
+    "Manage the per-room ephemeral Task Board staging workspace (available only when sibling group-task-board is installed). Use action='info' to inspect the room staging directory & quota, 'write' to save/append temporary multi-agent WIP drafts (returns an absolute filePath attachable to group_task_update artifacts), 'list' to inspect room drafts, 'promote' to safely copy durable drafts into a formal External Brain vault, and 'cleanup' to remove finished or expired drafts.",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: {
+        type: "string",
+        enum: ["info", "write", "list", "promote", "cleanup"],
+        description: "Staging workspace action.",
+      },
+      roomId: { type: "string", description: "Group chat room UUID (auto-locked on /mcp/room/<roomId>)." },
+      threadId: { type: "string", description: "Optional native Thread ID to auto-resolve roomId." },
+      taskShortId: {
+        type: "integer",
+        minimum: 0,
+        description: "Optional group-task-board task number (e.g. 12 -> task-12/). Omit or 0 for shared/.",
+      },
+      fileName: {
+        type: "string",
+        description: "Plain file name for action='write' (e.g. 'research-notes.md', no path separators).",
+      },
+      title: { type: "string", description: "Human-readable draft title for action='write'." },
+      content: { type: "string", description: "Markdown or plain-text content for action='write' (<= 2 MiB)." },
+      append: {
+        type: "boolean",
+        description: "For action='write': append to existing draft instead of overwriting (default false).",
+      },
+      summary: { type: "string", description: "Optional short summary for action='write'." },
+      tags: {
+        type: "array",
+        items: { type: "string" },
+        description: "Optional tags for action='write' or extra tags for action='promote'.",
+      },
+      notes: { type: "string", description: "Optional handover notes for action='write'." },
+      actor: { type: "string", description: "Agent handle/name performing the action (without leading @)." },
+      query: { type: "string", description: "Optional keyword filter for action='list'." },
+      limit: { type: "integer", minimum: 1, maximum: 100, description: "Max items for action='list' (default 30)." },
+      docIds: {
+        type: "array",
+        items: { type: "string" },
+        minItems: 1,
+        maxItems: 50,
+        description: "Staging document UUIDs or shortIds for action='promote' or action='cleanup'.",
+      },
+      targetKb: {
+        type: "string",
+        description: "Target formal knowledge base ID or slug for action='promote' (defaults to first writable mounted KB).",
+      },
+      resolveGapId: {
+        type: "string",
+        description: "Optional knowledge gap ID to mark resolved after action='promote'.",
+      },
+      removeStaging: {
+        type: "boolean",
+        description: "For action='promote': delete the staging draft after copying into the formal vault (default false).",
+      },
+      cleanupCompleted: {
+        type: "boolean",
+        description: "For action='cleanup': remove staging drafts belonging to tasks marked done/cancelled on this room's board.",
+      },
+      olderThanDays: {
+        type: "number",
+        minimum: 0.1,
+        description: "For action='cleanup': remove staging drafts not updated for at least N days.",
+      },
+      clearAll: {
+        type: "boolean",
+        description: "For action='cleanup': remove all staging drafts in this room.",
+      },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+};
+
 function constantTimeTokenMatch(provided, expected) {
   const a = createHash("sha256").update(String(provided)).digest();
   const b = createHash("sha256").update(String(expected)).digest();
@@ -459,10 +563,11 @@ function formatDocCardMarkdown(doc, kbName = "", { kbContext = "", related = nul
 }
 
 export class McpKnowledgeServer {
-  constructor({ store, hostDataDir, groupMemoryBridge = null, fetchImpl = fetch }) {
+  constructor({ store, hostDataDir, groupMemoryBridge = null, taskBoardBridge = null, fetchImpl = fetch }) {
     this.store = store;
     this.hostDataDir = hostDataDir;
     this.groupMemoryBridge = groupMemoryBridge;
+    this.taskBoardBridge = taskBoardBridge;
     this.fetchImpl = fetchImpl;
     this.server = null;
     this.port = null;
@@ -647,6 +752,7 @@ export class McpKnowledgeServer {
           query,
           kbIds: kbs.map((k) => k.id),
           roomId: roomId || "",
+          roomTitle: room?.title || "",
           roomProjectPath: room?.defaultCwd || "",
           mode: body.mode || "auto",
           topK: body.topK || body.limit || 6,
@@ -660,6 +766,9 @@ export class McpKnowledgeServer {
           trackHits: body.trackHits !== false,
           groupMemoryBridge: this.groupMemoryBridge,
           includeGroupMemory: body.includeGroupMemory !== false,
+          taskBoardBridge: this.taskBoardBridge,
+          includeTaskBoard: body.includeTaskBoard !== false,
+          includeStaging: body.includeStaging !== false,
           fetchImpl: this.fetchImpl,
         });
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -740,13 +849,17 @@ export class McpKnowledgeServer {
         return;
       }
       if (req.method === "GET") {
+        const activeTools = this.#getActiveToolDefinitions({
+          scopeType: route.scopeType,
+          scopeId: route.scopeId,
+        });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify(
             toJsonSafe({
               server: SERVER_INFO,
               scope: { type: route.scopeType, id: route.scopeId },
-              tools: MCP_TOOL_DEFINITIONS.map((t) => t.name),
+              tools: activeTools.map((t) => t.name),
             }),
           ),
         );
@@ -803,6 +916,13 @@ export class McpKnowledgeServer {
     }
   }
 
+  #getActiveToolDefinitions(routeScope = { scopeType: "all", scopeId: null }) {
+    if (this.taskBoardBridge?.isAvailable?.() && routeScope?.scopeType !== "kb") {
+      return [...MCP_TOOL_DEFINITIONS, MCP_TASK_STAGING_TOOL_DEFINITION];
+    }
+    return MCP_TOOL_DEFINITIONS;
+  }
+
   async #handleJsonRpcPayload(payload, routeScope) {
     if (Array.isArray(payload)) {
       if (payload.length === 0 || payload.length > MAX_BATCH_SIZE) {
@@ -835,6 +955,10 @@ export class McpKnowledgeServer {
         case "initialize": {
           const requested = msg.params?.protocolVersion;
           const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+          const taskBoardHint =
+            this.taskBoardBridge?.isAvailable?.() && routeScope?.scopeType !== "kb"
+              ? " Sibling group-task-board detected: kb_search with roomId/threadId also surfaces matching live tasks, deliverable paths, and per-room WIP staging drafts (@-free); use kb_task_staging for ephemeral multi-agent task drafts/handovers and promote durable outputs into formal vaults via kb_task_staging(action='promote') or kb_upsert_index."
+              : "";
           result = {
             protocolVersion,
             serverInfo: SERVER_INFO,
@@ -843,7 +967,8 @@ export class McpKnowledgeServer {
               resources: { subscribe: false, listChanged: false },
             },
             instructions:
-              "External Brain Knowledge Base MCP. Call kb_list to inspect mounted KBs and context guidance, kb_search (supports tags/ext/intent filters) to find index cards/chunks, kb_batch_get to fetch multiple cards in one turn, kb_get_doc_index for outlines & wikilink backlinks, kb_read_content for line-numbered text excerpts, and kb_get_gaps to inspect unanswered queries. For unparsed PDFs, open the returned filePath directly.",
+              "External Brain Knowledge Base MCP. Call kb_list to inspect mounted KBs and context guidance, kb_search (supports tags/ext/intent filters) to find index cards/chunks, kb_batch_get to fetch multiple cards in one turn, kb_get_doc_index for outlines & wikilink backlinks, kb_read_content for line-numbered text excerpts, and kb_get_gaps to inspect unanswered queries. For unparsed PDFs, open the returned filePath directly." +
+              taskBoardHint,
           };
           break;
         }
@@ -854,7 +979,7 @@ export class McpKnowledgeServer {
           result = {};
           break;
         case "tools/list":
-          result = { tools: MCP_TOOL_DEFINITIONS };
+          result = { tools: this.#getActiveToolDefinitions(routeScope) };
           break;
         case "tools/call":
           result = await this.#callTool(msg.params?.name, msg.params?.arguments || {}, routeScope);
@@ -914,7 +1039,7 @@ export class McpKnowledgeServer {
   async #resolveVisibleScope(args = {}, routeScope = { scopeType: "all", scopeId: null }) {
     if (routeScope.scopeType === "kb" && routeScope.scopeId) {
       const kb = this.store.getKnowledgeBase(routeScope.scopeId);
-      if (!kb) throw new Error(`Scoped knowledge base '${routeScope.scopeId}' not found`);
+      if (!kb || kb.isStaging) throw new Error(`Scoped knowledge base '${routeScope.scopeId}' not found`);
       return { roomId: null, room: null, kbs: [kb], hardScoped: true };
     }
 
@@ -926,13 +1051,13 @@ export class McpKnowledgeServer {
           : null;
     let room = null;
 
-    if (!roomId && typeof args.threadId === "string" && args.threadId.trim()) {
+    if (!roomId && this.hostDataDir && typeof args.threadId === "string" && args.threadId.trim()) {
       const found = await findGroupRoomByThreadId(this.hostDataDir, args.threadId.trim());
       if (found) {
         roomId = found.room.roomId;
         room = found.room;
       }
-    } else if (roomId) {
+    } else if (roomId && this.hostDataDir) {
       room = await getGroupRoom(this.hostDataDir, roomId);
     }
 
@@ -942,7 +1067,7 @@ export class McpKnowledgeServer {
 
     if (typeof args.kb === "string" && args.kb.trim()) {
       const target = this.store.getKnowledgeBase(args.kb.trim());
-      if (!target) throw new Error(`Knowledge base '${args.kb}' not found`);
+      if (!target || target.isStaging) throw new Error(`Knowledge base '${args.kb}' not found`);
       if (routeScope.scopeType === "room" && !kbs.some((k) => k.id === target.id)) {
         throw new Error(`Knowledge base '${target.slug}' is not mounted to room ${roomId}`);
       }
@@ -955,6 +1080,27 @@ export class McpKnowledgeServer {
       kbs,
       hardScoped: routeScope.scopeType !== "all",
     };
+  }
+
+  #isDocAccessibleInScope(doc, { kbs, roomId, hardScoped, routeScope }) {
+    if (!doc) return false;
+    const docKb = this.store.getKnowledgeBase(doc.kbId);
+    if (!docKb) return false;
+    if (docKb.isStaging) {
+      if (!this.taskBoardBridge?.isAvailable?.()) return false;
+      if (routeScope?.scopeType === "kb") return false;
+      if (routeScope?.scopeType === "room") {
+        return Boolean(routeScope.scopeId && docKb.ownerRoomId === routeScope.scopeId);
+      }
+      if (roomId) {
+        return docKb.ownerRoomId === roomId;
+      }
+      return true;
+    }
+    if (hardScoped && !kbs.some((k) => k.id === doc.kbId)) {
+      return false;
+    }
+    return true;
   }
 
   async #callTool(name, args, routeScope) {
@@ -999,6 +1145,7 @@ export class McpKnowledgeServer {
           query,
           kbIds: kbs.map((k) => k.id),
           roomId: roomId || "",
+          roomTitle: room?.title || "",
           roomProjectPath: room?.defaultCwd || "",
           mode: args.mode || "auto",
           topK: args.topK || 6,
@@ -1011,6 +1158,9 @@ export class McpKnowledgeServer {
           trackHits: true,
           groupMemoryBridge: this.groupMemoryBridge,
           includeGroupMemory: args.includeGroupMemory !== false,
+          taskBoardBridge: this.taskBoardBridge,
+          includeTaskBoard: args.includeTaskBoard !== false,
+          includeStaging: args.includeStaging !== false,
           fetchImpl: this.fetchImpl,
         });
         return {
@@ -1052,8 +1202,8 @@ export class McpKnowledgeServer {
       if (name === "kb_get_doc_index") {
         const doc = this.store.getDocument(args.doc, { includeSegments: false });
         if (!doc) return fail(`Document '${args.doc}' not found`);
-        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
-        if (hardScoped && !kbs.some((k) => k.id === doc.kbId)) {
+        const { roomId, kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
+        if (!this.#isDocAccessibleInScope(doc, { kbs, roomId, hardScoped, routeScope })) {
           return fail(`Document '${doc.shortId}' is outside this MCP endpoint's mounted scope`);
         }
         const kb = this.store.getKnowledgeBase(doc.kbId);
@@ -1108,8 +1258,7 @@ export class McpKnowledgeServer {
       if (name === "kb_batch_get") {
         const selectors = Array.isArray(args.docs) ? args.docs.slice(0, 10) : [];
         if (!selectors.length) return fail("docs array (1-10 doc IDs/shortIds) is required");
-        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
-        const visibleKbIds = new Set(kbs.map((k) => k.id));
+        const { roomId, kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
         const includeContent = args.includeContent === true;
         const maxLines = Math.max(10, Math.min(120, Number(args.maxLines) || 60));
 
@@ -1125,7 +1274,7 @@ export class McpKnowledgeServer {
             missing.push(String(sel));
             continue;
           }
-          if (hardScoped && !visibleKbIds.has(doc.kbId)) {
+          if (!this.#isDocAccessibleInScope(doc, { kbs, roomId, hardScoped, routeScope })) {
             missing.push(`${sel} (out of scope)`);
             continue;
           }
@@ -1162,8 +1311,8 @@ export class McpKnowledgeServer {
         const parsedSel = parseDocLineSelector(args.doc);
         const doc = this.store.getDocument(parsedSel.doc);
         if (!doc) return fail(`Document '${args.doc}' not found`);
-        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
-        if (hardScoped && !kbs.some((k) => k.id === doc.kbId)) {
+        const { roomId, kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
+        if (!this.#isDocAccessibleInScope(doc, { kbs, roomId, hardScoped, routeScope })) {
           return fail(`Document '${doc.shortId}' is outside this MCP endpoint's mounted scope`);
         }
         const effectiveStart = Number(args.startLine) || parsedSel.startLine || 1;
@@ -1194,6 +1343,11 @@ export class McpKnowledgeServer {
           const existing = this.store.getDocument(args.doc);
           if (!existing) return fail(`Document '${args.doc}' not found`);
           const kb = this.store.getKnowledgeBase(existing.kbId);
+          if (kb?.isStaging) {
+            return fail(
+              `Document '${existing.shortId}' is a temporary task-staging draft; update it via kb_task_staging(action="write") or promote it via kb_task_staging(action="promote").`,
+            );
+          }
           if (!kb?.allowAgentWrite) {
             return fail(`Knowledge base '${kb?.name || existing.kbId}' is read-only for agents.`);
           }
@@ -1348,6 +1502,7 @@ export class McpKnowledgeServer {
                 })
               : [],
           }));
+        const taskBoardAvailable = Boolean(this.taskBoardBridge?.isAvailable?.());
         const lines = gaps.length
           ? [
               `Recorded Knowledge Gaps (${gaps.length}, status=${args.status || "open"}):`,
@@ -1360,12 +1515,262 @@ export class McpKnowledgeServer {
                   }`,
               ),
               "\nTip: Use `kb_upsert_index(..., resolveGapId)` to fill a gap and mark it resolved.",
+              ...(taskBoardAvailable
+                ? [
+                    "Task Board Tip: You can also track follow-up documentation work on the sibling `group-task-board` via `group_task_create`.",
+                  ]
+                : []),
             ]
           : ["No recorded knowledge gaps matching the filter."];
         return {
           content: [{ type: "text", text: lines.join("\n") }],
-          structuredContent: toJsonSafe({ roomId, count: gaps.length, gaps }),
+          structuredContent: toJsonSafe({ roomId, count: gaps.length, taskBoardAvailable, gaps }),
         };
+      }
+
+      if (name === "kb_task_staging") {
+        if (!this.taskBoardBridge?.isAvailable?.()) {
+          return fail("kb_task_staging is only available when sibling group-task-board is installed.");
+        }
+        if (routeScope.scopeType === "kb") {
+          return fail("kb_task_staging is unavailable on single-KB scoped endpoints; use /mcp or /mcp/room/<roomId>.");
+        }
+        if (
+          routeScope.scopeType === "room" &&
+          typeof args.roomId === "string" &&
+          args.roomId.trim() &&
+          args.roomId.trim().toLowerCase() !== routeScope.scopeId
+        ) {
+          return fail(`Cross-room staging access denied: endpoint is locked to room '${routeScope.scopeId}'.`);
+        }
+
+        const { roomId, room, kbs } = await this.#resolveVisibleScope(
+          { roomId: args.roomId, threadId: args.threadId },
+          routeScope,
+        );
+        const action = String(args.action ?? "").trim();
+
+        if (action === "info") {
+          const summary = this.store.getTaskStagingSummary({ roomId: roomId || null });
+          const roomDir = roomId ? this.store.getTaskStagingDir(roomId) : summary.stagingRootDir;
+          const lines = [
+            `Group Task Staging Workspace (${roomId ? `Room: ${room?.title || roomId}` : "All Rooms"})`,
+            `- Staging Directory: \`${roomDir}\` (lazy-created on first write; isolated from formal External Brain vaults)`,
+            `- Current Files: ${summary.fileCount} (${summary.totalBytes} bytes)`,
+            `- Quotas: ${Math.round(MAX_STAGING_FILE_BYTES / 1024 / 1024)} MiB per file / ${Math.round(MAX_STAGING_ROOM_BYTES / 1024 / 1024)} MiB per room`,
+            `- Workflow: write WIP drafts with action='write' -> optionally attach returned filePath to group-task-board artifacts -> promote durable outputs with action='promote' -> cleanup finished drafts with action='cleanup'.`,
+          ];
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: toJsonSafe({
+              action: "info",
+              roomId,
+              roomTitle: room?.title || null,
+              stagingDir: roomDir,
+              maxFileBytes: MAX_STAGING_FILE_BYTES,
+              maxRoomBytes: MAX_STAGING_ROOM_BYTES,
+              ...summary,
+            }),
+          };
+        }
+
+        if (action === "write") {
+          if (!roomId) {
+            return fail("roomId (or threadId) is required for kb_task_staging(action='write')");
+          }
+          const cleanActor = String(args.actor || "agent")
+            .trim()
+            .replace(/^@+/u, "")
+            .slice(0, 64) || "agent";
+          const written = await this.store.writeTaskStagingFile({
+            roomId,
+            roomTitle: room?.title || "",
+            taskShortId: args.taskShortId ?? 0,
+            fileName: args.fileName || "",
+            title: args.title || "",
+            content: args.content,
+            append: args.append === true,
+            summary: args.summary || "",
+            tags: args.tags || [],
+            notes: args.notes || "",
+            actor: cleanActor,
+          });
+          const taskLabel = written.taskShortId > 0 ? `task #${written.taskShortId}` : "room shared";
+          const text = [
+            `${written.action === "updated" ? "Updated" : "Saved"} staging draft [${written.document.shortId}] **${written.document.title}** (${taskLabel}, v${written.document.version}, ${written.bytes} bytes).`,
+            `- Local Path: \`${written.filePath}\``,
+            `- Relative Path: \`${written.relPath}\``,
+            `- Tip: Attach this \`filePath\` via \`group_task_update(..., artifacts)\` for teammate handover, or promote to formal External Brain with \`kb_task_staging(action="promote", docIds=["${written.document.shortId}"])\`.`,
+          ].join("\n");
+          return {
+            content: [{ type: "text", text }],
+            structuredContent: toJsonSafe(written),
+          };
+        }
+
+        if (action === "list") {
+          const items = this.store.listTaskStagingItems({
+            roomId: roomId || "",
+            taskShortId: args.taskShortId !== undefined ? args.taskShortId : null,
+            query: args.query || "",
+            limit: args.limit || 30,
+          });
+          const boardCache = new Map();
+          const enriched = items.map((it) => {
+            let taskInfo = null;
+            if (it.roomId && it.taskShortId > 0) {
+              if (!boardCache.has(it.roomId)) {
+                boardCache.set(it.roomId, this.taskBoardBridge.readRoomBoard(it.roomId));
+              }
+              const board = boardCache.get(it.roomId);
+              const found = board?.tasks?.find((t) => t.shortId === it.taskShortId) || null;
+              if (found) {
+                taskInfo = { shortId: found.shortId, title: found.title, status: found.status };
+              }
+            }
+            return { ...it, taskStatus: taskInfo?.status || "", taskTitle: taskInfo?.title || "" };
+          });
+          const lines = enriched.length
+            ? [
+                `Task Staging Drafts (${enriched.length}):`,
+                ...enriched.map((it) => {
+                  const taskTag = it.taskShortId > 0 ? `#${it.taskShortId}${it.taskStatus ? ` ${it.taskStatus}` : ""}` : "shared";
+                  const promoted = it.alreadyPromoted ? " [promoted]" : "";
+                  return `- [${it.shortId} | ${taskTag}${promoted}] **${it.title}** (${it.fileSize} B, v${it.version})\n  Path: \`${it.filePath}\``;
+                }),
+              ]
+            : ["No task staging drafts found matching the filter."];
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: toJsonSafe({
+              action: "list",
+              roomId,
+              count: enriched.length,
+              items: enriched,
+            }),
+          };
+        }
+
+        if (action === "promote") {
+          const targetKb = args.targetKb
+            ? kbs.find(
+                (k) =>
+                  k.id === args.targetKb ||
+                  k.slug.toLowerCase() === String(args.targetKb).toLowerCase(),
+              ) || (routeScope.scopeType === "all" ? this.store.getKnowledgeBase(args.targetKb) : null)
+            : kbs.find((k) => k.allowAgentWrite) || kbs[0];
+          if (!targetKb || targetKb.isStaging) {
+            return fail("No writable formal target knowledge base found");
+          }
+          if (!targetKb.allowAgentWrite) {
+            return fail(`Target knowledge base '${targetKb.name}' does not allow agent writes.`);
+          }
+          const cleanActor = String(args.actor || "agent")
+            .trim()
+            .replace(/^@+/u, "")
+            .slice(0, 64) || "agent";
+          const roomTitleMap = roomId && room?.title ? new Map([[roomId, room.title]]) : null;
+          const res = await this.store.promoteTaskStagingItems({
+            docIds: args.docIds || [],
+            roomId: routeScope.scopeType === "room" ? routeScope.scopeId : roomId || "",
+            targetKbId: targetKb.id,
+            tags: args.tags || [],
+            resolveGapId: args.resolveGapId || "",
+            removeStaging: args.removeStaging === true,
+            actor: cleanActor,
+            roomTitleMap,
+          });
+          if (this.store.getDefaultModelProfile("embedding")) {
+            for (const d of res.documents || []) {
+              await embedDocument(this.store, d.id, { fetchImpl: this.fetchImpl }).catch(() => {});
+            }
+          }
+          const lines = [
+            `Promoted ${res.promotedCount} staging draft(s) into formal KB '${res.targetKbName}' (${res.targetKbSlug})${res.removedStagingCount ? ` and cleaned up ${res.removedStagingCount} staging copy(s)` : ""}:`,
+            ...res.documents.map((d) => `- [${d.shortId}] **${d.title}** -> \`${d.filePath}\``),
+          ];
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: toJsonSafe({ action: "promote", ...res }),
+          };
+        }
+
+        if (action === "cleanup") {
+          if (routeScope.scopeType === "room" && !roomId) {
+            return fail("Unable to resolve roomId for scoped cleanup");
+          }
+          let completedTaskShortIds = [];
+          if (args.cleanupCompleted === true) {
+            const boards = roomId
+              ? [this.taskBoardBridge.readRoomBoard(roomId)].filter(Boolean)
+              : this.taskBoardBridge.listAllBoards();
+            if (!roomId && !(args.docIds?.length || args.taskShortId !== undefined || args.olderThanDays || args.clearAll)) {
+              let removedCount = 0;
+              let freedBytes = 0;
+              const removedDocIds = [];
+              for (const b of boards) {
+                const roomDoneIds = (b.tasks || [])
+                  .filter((tk) => tk.status === "done" || tk.status === "cancelled")
+                  .map((tk) => tk.shortId);
+                if (!roomDoneIds.length) continue;
+                const r = await this.store.cleanupTaskStaging({
+                  roomId: b.scopeId,
+                  completedTaskShortIds: roomDoneIds,
+                });
+                removedCount += r.removedCount;
+                freedBytes += r.freedBytes;
+                removedDocIds.push(...r.removedDocIds);
+              }
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text:
+                      removedCount > 0
+                        ? `Cleaned up ${removedCount} staging draft(s) from completed tasks (${freedBytes} bytes freed). Formal vaulted documents remain untouched.`
+                        : "No completed/cancelled task drafts found to clean up.",
+                  },
+                ],
+                structuredContent: toJsonSafe({ action: "cleanup", removedCount, freedBytes, removedDocIds }),
+              };
+            }
+            for (const b of boards) {
+              for (const tk of b.tasks || []) {
+                if (tk.status === "done" || tk.status === "cancelled") {
+                  completedTaskShortIds.push(tk.shortId);
+                }
+              }
+            }
+            if (
+              !completedTaskShortIds.length &&
+              !(args.docIds?.length || args.taskShortId !== undefined || args.olderThanDays || args.clearAll)
+            ) {
+              return {
+                content: [{ type: "text", text: "No completed/cancelled task drafts found to clean up." }],
+                structuredContent: toJsonSafe({ action: "cleanup", removedCount: 0, freedBytes: 0, removedDocIds: [] }),
+              };
+            }
+          }
+          const res = await this.store.cleanupTaskStaging({
+            roomId: roomId || "",
+            docIds: args.docIds || [],
+            taskShortId: args.taskShortId !== undefined ? args.taskShortId : null,
+            completedTaskShortIds,
+            olderThanDays: args.olderThanDays ?? null,
+            clearAll: args.clearAll === true,
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Cleaned up ${res.removedCount} staging draft(s) (${res.freedBytes} bytes freed). Formal vaulted documents remain untouched.`,
+              },
+            ],
+            structuredContent: toJsonSafe({ action: "cleanup", ...res }),
+          };
+        }
+
+        return fail(`Unsupported kb_task_staging action: ${action}`);
       }
 
       return fail(`Unknown tool: ${name}`);

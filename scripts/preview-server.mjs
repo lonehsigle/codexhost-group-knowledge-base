@@ -15,14 +15,19 @@ const tempRoot = await mkdtemp(path.join(os.tmpdir(), "ekb-preview-"));
 const hostDataDir = path.join(tempRoot, "codexhost-data");
 const extDataDir = path.join(hostDataDir, "host-extension-data", "group-knowledge-base");
 const groupMemDir = path.join(hostDataDir, "host-extension-data", "group-memory");
+const taskBoardDir = path.join(hostDataDir, "host-extension-data", "group-task-board");
+const taskBoardBoardsDir = path.join(taskBoardDir, "boards");
 const groupsDir = path.join(hostDataDir, "mapping-store", "groups");
 const sampleDocsDir = path.join(tempRoot, "sample-docs");
 const sampleFolderDir = path.join(tempRoot, "sample-folder");
+const sampleDeliverablesDir = path.join(tempRoot, "task-deliverables");
 
 await mkdir(extDataDir, { recursive: true });
 await mkdir(groupMemDir, { recursive: true });
+await mkdir(taskBoardBoardsDir, { recursive: true });
 await mkdir(groupsDir, { recursive: true });
 await mkdir(sampleDocsDir, { recursive: true });
+await mkdir(sampleDeliverablesDir, { recursive: true });
 await mkdir(path.join(sampleFolderDir, "architecture"), { recursive: true });
 await mkdir(path.join(sampleFolderDir, "runbooks"), { recursive: true });
 await mkdir(path.join(sampleFolderDir, "specs"), { recursive: true });
@@ -246,6 +251,204 @@ function seedMockGroupMemoryDb(dbPath) {
 
 seedMockGroupMemoryDb(path.join(groupMemDir, "memory.sqlite"));
 
+// Seed sample task-board deliverable files & sibling `group-task-board` boards + local mock MCP
+const deliverableDesignPath = path.join(sampleDeliverablesDir, "sample-deliverable-design.md");
+const deliverableReportPath = path.join(sampleDeliverablesDir, "sample-deliverable-report.pdf");
+const deliverableSigPath = path.join(sampleDeliverablesDir, "webhook-sig-migration.md");
+await writeFile(
+  deliverableDesignPath,
+  [
+    "# 支付网关幂等与多活改造方案",
+    "",
+    "本方案用于核心支付链路双活容灾与回调幂等去重。",
+    "",
+    "## 1. 幂等表与索引设计",
+    "以 `merchant_id + out_trade_no` 建立唯一索引并配合 Redis 24h 去重缓存。",
+    "",
+    "## 2. 双活切流演练清单",
+    "跨区切流要求在 30 秒内完成，零重复扣款。",
+  ].join("\n"),
+);
+await writeFile(
+  deliverableReportPath,
+  Buffer.from("%PDF-1.4\n% Sample task deliverable stress test report PDF\n%%EOF\n"),
+);
+await writeFile(
+  deliverableSigPath,
+  [
+    "# 支付回调签名验签改造说明",
+    "",
+    "记录由 MD5 升级至 HMAC-SHA256 + X-Pay-Timestamp 的迁移步骤与灰度开关。",
+    "",
+    "## 1. 兼容期双签校验",
+    "灰度期间允许老商户按白名单回退并输出告警日志。",
+  ].join("\n"),
+);
+
+const tbNowIso = new Date().toISOString();
+const room1BoardPath = path.join(taskBoardBoardsDir, `${room1Id}.json`);
+const room2BoardPath = path.join(taskBoardBoardsDir, `${room2Id}.json`);
+await writeFile(
+  room1BoardPath,
+  JSON.stringify(
+    {
+      scopeId: room1Id,
+      boardVersion: 5,
+      updatedAt: tbNowIso,
+      tasks: [
+        {
+          id: "tb-task-11",
+          shortId: 11,
+          title: "支付网关幂等与多活改造方案",
+          status: "done",
+          priority: "high",
+          assignee: "@架构师",
+          progressNote: "已完成评审并交付设计稿与压测报告，建议沉淀入外脑长期归档",
+          detail:
+            "最终架构评审结论：全面启用 `merchant_id + out_trade_no` 组合幂等键，双活切流耗时控制在 30 秒以内，压测峰值 1500 QPS 零重复扣款。",
+          artifacts: [
+            { path: deliverableDesignPath, label: "多活与幂等设计文档", kind: "file" },
+            { path: deliverableReportPath, label: "1500 QPS 压测验收报告 PDF", kind: "file" },
+          ],
+          createdAt: tbNowIso,
+          updatedAt: tbNowIso,
+          completedAt: tbNowIso,
+        },
+        {
+          id: "tb-task-12",
+          shortId: 12,
+          title: "支付回调签名验签改造（HMAC-SHA256）",
+          status: "in_progress",
+          priority: "high",
+          assignee: "@审查官",
+          progressNote: "正在推进旧商户白名单灰度切换与 X-Pay-Timestamp 防重放告警联调",
+          detail:
+            "支付回调签名验签改造：全面弃用 MD5，统一使用 HMAC-SHA256 与 5 分钟防重放窗口，旧商户兼容期 14 天。",
+          artifacts: [{ path: deliverableSigPath, label: "回调验签迁移说明", kind: "file" }],
+          createdAt: tbNowIso,
+          updatedAt: tbNowIso,
+          completedAt: "",
+        },
+      ],
+    },
+    null,
+    2,
+  ),
+);
+await writeFile(
+  room2BoardPath,
+  JSON.stringify(
+    {
+      scopeId: room2Id,
+      boardVersion: 2,
+      updatedAt: tbNowIso,
+      tasks: [
+        {
+          id: "tb-task-r2-1",
+          shortId: 1,
+          title: "Q4 支付页面改版需求冻结（仅产品群可见）",
+          status: "done",
+          priority: "normal",
+          assignee: "产品经理",
+          progressNote: "产品评审群已完成需求冻结",
+          detail: "产品需求评审群内部结论：Q4 视觉改版延期一周，切勿泄露给其他群聊。",
+          artifacts: [],
+          createdAt: tbNowIso,
+          updatedAt: tbNowIso,
+          completedAt: tbNowIso,
+        },
+      ],
+    },
+    null,
+    2,
+  ),
+);
+
+// Lightweight local mock `group-task-board` MCP server for one-click knowledge-gap dispatch testing
+const mockTaskBoardMcpServer = createServer(async (req, res) => {
+  const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+  if (reqUrl.pathname !== "/mcp" || req.method !== "POST") {
+    res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: "Not Found" }));
+    return;
+  }
+  try {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (rpc.method === "tools/call" && rpc.params?.name === "group_task_create") {
+      const args = rpc.params.arguments || {};
+      const targetScope = String(args.roomId || room1Id).trim().toLowerCase();
+      const boardFile = path.join(taskBoardBoardsDir, `${targetScope}.json`);
+      let board = { scopeId: targetScope, boardVersion: 0, updatedAt: new Date().toISOString(), tasks: [] };
+      try {
+        board = JSON.parse(await readFile(boardFile, "utf8"));
+      } catch {
+        // create new board
+      }
+      const nextShortId = board.tasks.reduce((max, t) => Math.max(max, Number(t.shortId) || 0), 0) + 1;
+      const nowIso = new Date().toISOString();
+      const newTask = {
+        id: `tb-task-${targetScope.slice(0, 6)}-${nextShortId}`,
+        shortId: nextShortId,
+        title: String(args.title || "未命名任务"),
+        status: args.status || "todo",
+        priority: args.priority || "normal",
+        assignee: args.assignee || "",
+        progressNote: args.progressNote || "",
+        detail: args.detail || "",
+        artifacts: Array.isArray(args.artifacts) ? args.artifacts : [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: "",
+      };
+      board.tasks.push(newTask);
+      board.boardVersion = (Number(board.boardVersion) || 0) + 1;
+      board.updatedAt = nowIso;
+      await writeFile(boardFile, JSON.stringify(board, null, 2));
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id ?? null,
+          result: {
+            content: [{ type: "text", text: `Created task #${newTask.shortId}: ${newTask.title}` }],
+            structuredContent: {
+              scopeId: targetScope,
+              boardVersion: board.boardVersion,
+              task: newTask,
+            },
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32601, message: "Method not found" } }));
+  } catch (err) {
+    res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+  }
+});
+await new Promise((resolve) => mockTaskBoardMcpServer.listen(0, "127.0.0.1", resolve));
+const mockTaskBoardMcpPort = mockTaskBoardMcpServer.address().port;
+const mockTaskBoardMcpUrl = `http://127.0.0.1:${mockTaskBoardMcpPort}/mcp`;
+await writeFile(
+  path.join(taskBoardDir, "mcp-runtime.json"),
+  JSON.stringify(
+    {
+      running: true,
+      url: mockTaskBoardMcpUrl,
+      sseUrl: `http://127.0.0.1:${mockTaskBoardMcpPort}/sse`,
+      port: mockTaskBoardMcpPort,
+      pid: process.pid,
+      updatedAt: tbNowIso,
+    },
+    null,
+    2,
+  ),
+);
+
 // Simulated CodexHost Group Shared Memory store (with pre-existing `group-memory` block for coexistence verification)
 function makeFakeGroupMemoryBlock(scope, body) {
   const hash = createHash("sha256").update(scope + body).digest("hex");
@@ -259,13 +462,20 @@ const room1GroupMemBody = [
   "",
 ].join("\n");
 
+const room1TaskBoardBlock = [
+  "<!-- group-task-board:start -->",
+  "### 群聊任务看板规范",
+  "- 任务进展与交付产物路径请同步登记在 `group-task-board`",
+  "<!-- group-task-board:end -->",
+].join("\n");
+
 const mockSharedMemories = new Map([
   [
     room1Id,
     {
       version: 2,
       maxBytes: 4096,
-      content: `本群用于核心后端架构评审与线上排障。\n\n${makeFakeGroupMemoryBlock(`group:${room1Id}`, room1GroupMemBody)}`,
+      content: `本群用于核心后端架构评审与线上排障。\n\n${makeFakeGroupMemoryBlock(`group:${room1Id}`, room1GroupMemBody)}\n\n${room1TaskBoardBlock}`,
     },
   ],
   [
@@ -334,6 +544,39 @@ await handlers.get("search.hitTest")({
   roomId: room1Id,
   recordGaps: true,
 });
+// Seed two ephemeral task-staging drafts for room1 (#11 done & #12 in_progress)
+await handlers.get("taskBoard.stagingWrite")({
+  roomId: room1Id,
+  taskShortId: 11,
+  fileName: "task-11-review-notes.md",
+  title: "双活压测评审临时记录",
+  content: [
+    "# 双活压测评审临时记录",
+    "",
+    "记录任务 #11 压测过程中的临时指标与回放参数，供评审后决定是否转正入正式外脑。",
+    "",
+    "## 压测回放摘要",
+    "1500 QPS 下跨区切流耗时 24 秒，幂等表无冲突锁等待。",
+  ].join("\n"),
+  notes: "任务 #11 已完成，评审确认后可转正并清理临时副本。",
+  actor: "architect",
+});
+await handlers.get("taskBoard.stagingWrite")({
+  roomId: room1Id,
+  taskShortId: 12,
+  fileName: "hmac-rollout-draft.md",
+  title: "HMAC-SHA256 白名单阶梯灰度草案",
+  content: [
+    "# HMAC-SHA256 白名单阶梯灰度草案",
+    "",
+    "本稿为任务 #12 进行中的临时协作方案，记录阶梯灰度放量节奏与 X-Pay-Timestamp 告警阈值。",
+    "",
+    "## 阶梯放量节奏",
+    "首日放量 10% 白名单商户，观察签名拒绝率低于 0.05% 后扩量至 50%。",
+  ].join("\n"),
+  notes: "仍在联调阶段（WIP），待全量切流完成后再转正。",
+  actor: "reviewer",
+});
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -374,6 +617,7 @@ const htmlShell = `<!doctype html>
           </select>
         </div>
       </div>
+      <div id="sidebar-opentab-banner" data-preview-opentab-banner style="display:none;padding:6px 10px;font-size:11px;background:#ecfdf5;color:#065f46;border-bottom:1px solid #a7f3d0;"></div>
       <div id="sidebar-root"></div>
     </aside>
   </div>
@@ -422,18 +666,31 @@ const htmlShell = `<!doctype html>
     });
 
     const sessionListeners = new Set();
+    const paramsListeners = new Set();
     let currentSessionId = "${room1Id}";
     const switcher = document.getElementById("room-switcher");
     switcher.addEventListener("change", () => {
       currentSessionId = switcher.value;
       for (const fn of sessionListeners) fn({ id: currentSessionId });
     });
+    window.__lastOpenedRightTab = null;
+    window.__triggerSideParams = (nextParams) => {
+      for (const fn of paramsListeners) fn(nextParams);
+    };
 
     activateWeb({
       backend,
       storage: { onChange: () => () => {} },
       track: () => {},
       rightSidebar: {
+        openTab(tabId, opts) {
+          window.__lastOpenedRightTab = { tabId, opts: opts || null };
+          const banner = document.getElementById("sidebar-opentab-banner");
+          if (banner) {
+            banner.style.display = "block";
+            banner.textContent = "已模拟跳转到右侧栏标签：" + tabId + " " + JSON.stringify(opts?.params || {});
+          }
+        },
         registerTab(tab) {
           tab.render(document.getElementById("sidebar-root"), {
             sessionId: currentSessionId,
@@ -441,6 +698,10 @@ const htmlShell = `<!doctype html>
             onSessionChange(cb) {
               sessionListeners.add(cb);
               return () => sessionListeners.delete(cb);
+            },
+            onParamsChange(cb) {
+              paramsListeners.add(cb);
+              return () => paramsListeners.delete(cb);
             },
           });
           return () => {};
@@ -472,6 +733,9 @@ const server = createServer(async (req, res) => {
         sampleFolderDir,
         samplePdfPath,
         sampleMdPath,
+        sampleDeliverablesDir,
+        taskBoardDir,
+        mockTaskBoardMcpUrl,
         room1Id,
         room2Id,
       }),
@@ -604,6 +868,7 @@ server.listen(port, "127.0.0.1", () => {
 
 async function shutdown() {
   server.close();
+  mockTaskBoardMcpServer.close();
   await disposeBackend().catch(() => {});
   await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
   process.exit(0);

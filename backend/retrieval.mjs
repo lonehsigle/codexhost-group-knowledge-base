@@ -14,6 +14,7 @@
  */
 
 import { embedTexts, rerankTexts } from "./models.mjs";
+import { extractTaskShortIdFromStagingDoc } from "./store.mjs";
 
 export function cosineSimilarity(a, b) {
   if (!a || !b || a.length === 0 || a.length !== b.length) return 0;
@@ -373,6 +374,7 @@ export async function searchKnowledgeBases(
     query,
     kbIds = [],
     roomId = "",
+    roomTitle = "",
     roomProjectPath = "",
     mode = "auto", // auto | index | vector | hybrid
     topK = 6,
@@ -388,6 +390,9 @@ export async function searchKnowledgeBases(
     groupMemoryBridge = null,
     includeGroupMemory = true,
     includeProjectMemories = undefined,
+    taskBoardBridge = null,
+    includeTaskBoard = true,
+    includeStaging = true,
     fetchImpl = fetch,
   } = {},
 ) {
@@ -443,6 +448,8 @@ export async function searchKnowledgeBases(
       kbContexts: [],
       memoryHits: [],
       memoryOverrides: [],
+      taskHits: [],
+      stagingHits: [],
       hits: [],
     };
   }
@@ -718,6 +725,68 @@ export async function searchKnowledgeBases(
     }
   }
 
+  // 7. Optional read-only joint recall from sibling `group-task-board` (strictly room-isolated, @-free)
+  let taskHits = [];
+  if (includeTaskBoard && roomId && taskBoardBridge?.isAvailable?.()) {
+    try {
+      taskHits = taskBoardBridge.searchTasks({
+        query: cleanQuery,
+        roomId,
+        roomTitle: roomTitle || "",
+        topK: 4,
+      });
+    } catch {
+      taskHits = [];
+    }
+  }
+
+  // 8. Optional room-isolated task-staging workspace recall (ephemeral WIP drafts; never pollutes formal hits or gap radar)
+  let stagingHits = [];
+  if (includeStaging && roomId && taskBoardBridge?.isAvailable?.()) {
+    try {
+      const stagingKb = store.getTaskStagingKb(roomId);
+      if (stagingKb) {
+        const stagingDocs = store.listDocuments(stagingKb.id, { includeDisabled: false, ext: normalizedExt });
+        if (stagingDocs.length > 0) {
+          const stagingFts = queryFtsBm25Scores(store.db, [stagingKb.id], parsedQuery.phrases);
+          const stagingSegs = store.listSegmentsForKbs([stagingKb.id], { enabledOnly: true });
+          const promotedIds = store.getPromotedStagingDocIds();
+          const minStagingScore = Math.max(0.08, threshold);
+          const scoredStaging = [];
+          for (const doc of stagingDocs) {
+            const segs = stagingSegs.get(doc.id) || [];
+            const scored = scoreDocumentKeyword(doc, segs, parsedQuery, stagingFts, parsedIntent);
+            if (!scored || scored.keywordScore < minStagingScore) continue;
+            scoredStaging.push({
+              docId: doc.id,
+              shortId: doc.shortId,
+              roomId: stagingKb.ownerRoomId || roomId,
+              taskShortId: extractTaskShortIdFromStagingDoc(doc),
+              title: doc.title,
+              filePath: doc.filePath,
+              relPath: doc.relPath,
+              ext: doc.ext,
+              fileSize: doc.fileSize,
+              summary: doc.summary,
+              tags: doc.tags,
+              version: doc.version || 1,
+              updatedAt: doc.updatedAt,
+              alreadyPromoted: promotedIds.has(doc.id.toLowerCase()),
+              matchedSegment: scored.matchedSegment || null,
+              score: scored.keywordScore,
+            });
+          }
+          scoredStaging.sort(
+            (a, b) => b.score - a.score || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0),
+          );
+          stagingHits = scoredStaging.slice(0, 4);
+        }
+      }
+    } catch {
+      stagingHits = [];
+    }
+  }
+
   return {
     query: cleanQuery,
     intent: cleanIntent,
@@ -730,6 +799,8 @@ export async function searchKnowledgeBases(
     kbContexts,
     memoryHits,
     memoryOverrides,
+    taskHits,
+    stagingHits,
     hits: finalHits,
   };
 }
@@ -770,49 +841,84 @@ export function formatSearchHitsMarkdown(result) {
       lines.push(`- [${badge} | ${m.kind} | ${m.scopeTitle}] ${m.text}`);
     }
   }
+  if (result.taskHits?.length) {
+    lines.push("Related Group Task Board Context (live tasks & deliverables in this room, @-free):");
+    for (const tk of result.taskHits) {
+      const owner = tk.assignee ? ` (${tk.assignee})` : "";
+      const note = tk.progressNote ? ` — ${tk.progressNote}` : "";
+      const arts =
+        tk.artifacts?.length > 0
+          ? ` | artifacts: ${tk.artifacts
+              .slice(0, 3)
+              .map((a) => `\`${a.path}\``)
+              .join(", ")}`
+          : "";
+      lines.push(`- [#${tk.shortId} | ${tk.status}] ${tk.title}${owner}${note}${arts}`);
+    }
+  }
   if (!result.hits.length) {
     lines.push(
       result.gapRecorded
         ? "No matching external brain index entries found (recorded as a knowledge gap for follow-up)."
         : "No matching external brain index entries found.",
     );
-    lines.push("</external_brain_search>");
-    return lines.join("\n");
+  } else {
+    for (let i = 0; i < result.hits.length; i += 1) {
+      const h = result.hits[i];
+      const missingBadge = h.status === "missing" ? " [FILE MISSING]" : "";
+      lines.push(
+        `\n${i + 1}. [${h.shortId}] **${h.title}**${missingBadge} (KB: ${h.kbName} | score: ${h.score} | type: ${h.ext || h.sourceType} | mode: ${h.parseMode} | v${h.version || 1})`,
+      );
+      if (h.filePath) {
+        lines.push(
+          h.status === "missing"
+            ? `   - Path: \`${h.filePath}\` ⚠️ (local source file currently missing; rely on index card summary or sync folder)`
+            : `   - Path: \`${h.filePath}\``,
+        );
+      }
+      if (h.summary) lines.push(`   - Summary: ${h.summary}`);
+      if (h.tags?.length) lines.push(`   - Tags: ${h.tags.join(", ")}`);
+      if (h.links?.length) lines.push(`   - Links: ${h.links.slice(0, 6).map((l) => `[[${l}]]`).join(", ")}`);
+      if (h.matchedProblem) lines.push(`   - Matched Question: ${h.matchedProblem}`);
+      if (h.outline?.length) {
+        const compactOutline = h.outline
+          .slice(0, 6)
+          .map((o) => (o.hint ? `${o.hint} ${o.title}` : o.title))
+          .join(" | ");
+        lines.push(`   - Outline: ${compactOutline}`);
+      }
+      if (h.matchedSegment?.snippet && h.matchedSegment.kind !== "index_card") {
+        lines.push(
+          `   - Matched Chunk (${h.matchedSegment.pageHint || h.matchedSegment.heading || "segment"}): ${h.matchedSegment.snippet.replace(/\s+/gu, " ").slice(0, 260)}`,
+        );
+      }
+    }
   }
 
-  for (let i = 0; i < result.hits.length; i += 1) {
-    const h = result.hits[i];
-    const missingBadge = h.status === "missing" ? " [FILE MISSING]" : "";
+  if (result.stagingHits?.length) {
+    lines.push("\n## Group Task Staging Workspace (WIP · Ephemeral)");
+    for (const sh of result.stagingHits) {
+      const taskBadge = sh.taskShortId > 0 ? `WIP · #${sh.taskShortId}` : "WIP · shared";
+      const promotedNote = sh.alreadyPromoted ? " · promoted" : "";
+      lines.push(
+        `- [${taskBadge}${promotedNote} | ${sh.shortId}] **${sh.title}** (score: ${sh.score} | v${sh.version || 1})`,
+      );
+      if (sh.filePath) lines.push(`  - Path: \`${sh.filePath}\``);
+      if (sh.summary) lines.push(`  - Summary: ${sh.summary.slice(0, 240)}`);
+      if (sh.matchedSegment?.snippet) {
+        lines.push(`  - Excerpt: ${sh.matchedSegment.snippet.replace(/\s+/gu, " ").slice(0, 220)}`);
+      }
+    }
     lines.push(
-      `\n${i + 1}. [${h.shortId}] **${h.title}**${missingBadge} (KB: ${h.kbName} | score: ${h.score} | type: ${h.ext || h.sourceType} | mode: ${h.parseMode} | v${h.version || 1})`,
+      "  - Tip: Staging drafts are temporary per-room files. Read via `kb_read_content(doc)`, continue editing via `kb_task_staging(action=\"write\")`, or promote durable outputs via `kb_task_staging(action=\"promote\")`.",
     );
-    if (h.filePath) {
-      lines.push(
-        h.status === "missing"
-          ? `   - Path: \`${h.filePath}\` ⚠️ (local source file currently missing; rely on index card summary or sync folder)`
-          : `   - Path: \`${h.filePath}\``,
-      );
-    }
-    if (h.summary) lines.push(`   - Summary: ${h.summary}`);
-    if (h.tags?.length) lines.push(`   - Tags: ${h.tags.join(", ")}`);
-    if (h.links?.length) lines.push(`   - Links: ${h.links.slice(0, 6).map((l) => `[[${l}]]`).join(", ")}`);
-    if (h.matchedProblem) lines.push(`   - Matched Question: ${h.matchedProblem}`);
-    if (h.outline?.length) {
-      const compactOutline = h.outline
-        .slice(0, 6)
-        .map((o) => (o.hint ? `${o.hint} ${o.title}` : o.title))
-        .join(" | ");
-      lines.push(`   - Outline: ${compactOutline}`);
-    }
-    if (h.matchedSegment?.snippet && h.matchedSegment.kind !== "index_card") {
-      lines.push(
-        `   - Matched Chunk (${h.matchedSegment.pageHint || h.matchedSegment.heading || "segment"}): ${h.matchedSegment.snippet.replace(/\s+/gu, " ").slice(0, 260)}`,
-      );
-    }
   }
-  lines.push(
-    "\nTip: Call `kb_batch_get(docs)` to fetch multiple full cards at once, `kb_get_doc_index(doc)` for outlines & related links, `kb_read_content(doc)` for line-numbered text excerpts, or open `filePath` directly for unparsed PDFs.",
-  );
+
+  if (result.hits.length) {
+    lines.push(
+      "\nTip: Call `kb_batch_get(docs)` to fetch multiple full cards at once, `kb_get_doc_index(doc)` for outlines & related links, `kb_read_content(doc)` for line-numbered text excerpts, or open `filePath` directly for unparsed PDFs.",
+    );
+  }
   lines.push("</external_brain_search>");
   return lines.join("\n");
 }

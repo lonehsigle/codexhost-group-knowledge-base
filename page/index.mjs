@@ -22,6 +22,14 @@ const MEMORY_KIND_ZH = {
   state: "状态",
 };
 
+const TASK_STATUS_ZH = {
+  todo: "待办",
+  in_progress: "进行中",
+  blocked: "阻塞",
+  done: "已完成",
+  cancelled: "已取消",
+};
+
 const CLIENT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const CLIENT_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const CLIENT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
@@ -425,6 +433,7 @@ export async function mount(root, api) {
     hitTopK: 6,
     hitUseRerank: true,
     hitIncludeGroupMemory: true,
+    hitIncludeTaskBoard: true,
     hitQuery: "",
     hitIntent: "",
     hitTagsText: "",
@@ -454,6 +463,43 @@ export async function mount(root, api) {
     memoryPromoteKbId: "",
     memoryPromoteTitle: "",
     memoryPromoteTags: "",
+
+    // Promote from Group Task Board Drawer
+    taskDrawerOpen: false,
+    taskDrawerTab: "deliverables", // deliverables | staging
+    taskLoading: false,
+    taskBoardRooms: [],
+    taskDeliverables: [],
+    taskRoomFilter: "",
+    taskStatusFilter: "deliverable",
+    taskOnlyUnpromoted: true,
+    taskSearch: "",
+    taskSelectedKeys: [],
+    taskPromoteKbId: "",
+    taskPromoteTags: "",
+    taskIncludeSummary: true,
+
+    // Task Board Ephemeral Staging Workspace (Sub-tab inside Task Board Drawer)
+    stagingLoading: false,
+    stagingRooms: [],
+    stagingItems: [],
+    stagingDir: "",
+    stagingSummary: { fileCount: 0, totalBytes: 0, roomCount: 0 },
+    stagingRoomFilter: "",
+    stagingSearch: "",
+    stagingSelectedIds: [],
+    stagingPromoteKbId: "",
+    stagingPromoteTags: "",
+    stagingRemoveAfterPromote: false,
+    stagingNewOpen: false,
+    stagingNewDraft: {
+      roomId: "",
+      taskShortId: "",
+      fileName: "",
+      title: "",
+      content: "",
+      notes: "",
+    },
 
     // Model Form
     modelDraft: {
@@ -688,6 +734,76 @@ export async function mount(root, api) {
     void loadMemoryEntries();
   }
 
+  async function loadTaskDeliverables() {
+    state.taskLoading = true;
+    render();
+    try {
+      const res = await invoke("taskBoard.listDeliverables", {
+        roomId: state.taskRoomFilter || "",
+        statusFilter: state.taskStatusFilter || "deliverable",
+        query: state.taskSearch || "",
+        onlyUnpromoted: state.taskOnlyUnpromoted,
+        limit: 100,
+      });
+      if (disposed) return;
+      state.taskBoardRooms = res.rooms || [];
+      state.taskDeliverables = res.tasks || [];
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.taskLoading = false;
+      render();
+    }
+  }
+
+  async function loadTaskStagingItems() {
+    state.stagingLoading = true;
+    render();
+    try {
+      const res = await invoke("taskBoard.stagingList", {
+        roomId: state.stagingRoomFilter || "",
+        query: state.stagingSearch || "",
+        limit: 120,
+      });
+      if (disposed) return;
+      state.stagingRooms = res.rooms || [];
+      state.stagingItems = res.items || [];
+      state.stagingDir = res.stagingDir || res.stagingRootDir || "";
+      state.stagingSummary = res.summary || { fileCount: 0, totalBytes: 0, roomCount: 0 };
+      const existingIds = new Set(state.stagingItems.map((it) => it.docId));
+      state.stagingSelectedIds = state.stagingSelectedIds.filter((id) => existingIds.has(id));
+      if (!state.stagingNewDraft.roomId && (state.stagingRooms.length || state.overview?.rooms?.length)) {
+        state.stagingNewDraft.roomId = state.stagingRooms[0]?.roomId || state.overview.rooms[0]?.roomId || "";
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      state.stagingLoading = false;
+      render();
+    }
+  }
+
+  function openTaskBoardDrawer(initialTab = "deliverables") {
+    state.taskDrawerOpen = true;
+    state.taskDrawerTab = initialTab === "staging" ? "staging" : "deliverables";
+    const defaultKb = state.selectedKbId || state.overview?.kbs?.[0]?.id || "";
+    state.taskPromoteKbId = defaultKb;
+    state.stagingPromoteKbId = defaultKb;
+    state.taskSelectedKeys = [];
+    state.stagingSelectedIds = [];
+    state.taskPromoteTags = "";
+    state.stagingPromoteTags = "";
+    state.stagingNewOpen = false;
+    if (!state.stagingNewDraft.roomId && state.overview?.rooms?.length) {
+      state.stagingNewDraft.roomId = state.overview.rooms[0].roomId;
+    }
+    if (state.taskDrawerTab === "staging") {
+      void loadTaskStagingItems();
+    } else {
+      void loadTaskDeliverables();
+    }
+  }
+
   async function loadNavCardPreview(roomId, { remove = false } = {}) {
     if (!roomId) return;
     state.navSyncRoomId = roomId;
@@ -754,11 +870,15 @@ export async function mount(root, api) {
       if (disposed) return;
       state.navSyncVersion = Number(updated?.version ?? mem.version + 1);
       state.navSyncPreview = freshPreview;
+      const preservedTargets = [
+        preview.hasGroupMemorySection ? "group-memory" : "",
+        preview.hasTaskBoardSection ? "group-task-board" : "",
+      ].filter(Boolean);
       showToast(
         remove
           ? "已从群共享记忆撤回外脑导航卡（其他段落不受影响）"
-          : preview.hasGroupMemorySection
-            ? "已同步外脑导航卡到群共享记忆（完整保留原有 group-memory 段落）"
+          : preservedTargets.length > 0
+            ? `已同步外脑导航卡到群共享记忆（完整保留 ${preservedTargets.join(" 与 ")} 段落）`
             : "已同步外脑导航卡到群共享记忆",
       );
     } catch (err) {
@@ -1060,6 +1180,11 @@ export async function mount(root, api) {
           ${
             ov?.memoryBridge?.available
               ? `<button type="button" class="ekb-btn" data-action="open-memory-drawer" title="从同机 group-memory 增强记忆库一键沉淀为外脑长期索引卡">🧠 ${escapeHtml(t("btn.promoteMemory"))} <span class="ekb-tab-count">${ov.memoryBridge.promoteCandidateCount}</span></button>`
+              : ""
+          }
+          ${
+            ov?.taskBoardBridge?.available
+              ? `<button type="button" class="ekb-btn" data-action="open-taskboard-drawer" title="从同机 group-task-board 任务看板沉淀已完成交付产物，或管理临时协作暂存区">📋 ${escapeHtml(t("btn.promoteTaskBoard"))} <span class="ekb-tab-count">${ov.taskBoardBridge.pendingDeliverableCount}</span>${ov.taskBoardBridge.stagingFileCount > 0 ? `<span class="ekb-tab-count ekb-tab-count-amber" title="临时协作暂存稿数量">🧪 ${ov.taskBoardBridge.stagingFileCount}</span>` : ""}</button>`
               : ""
           }
           <button type="button" class="ekb-btn" data-action="refresh">${escapeHtml(t("btn.refresh"))}</button>
@@ -1469,6 +1594,7 @@ export async function mount(root, api) {
       hasToken: ov?.settings?.hasToken,
       roomId: effectiveRoomId,
       roomTitle: selectedRoom?.title || "",
+      taskBoardAvailable: Boolean(ov?.taskBoardBridge?.available),
     });
 
     return `
@@ -1551,8 +1677,8 @@ export async function mount(root, api) {
             <div class="ekb-nav-sync-card" data-nav-sync-panel>
               <div class="ekb-card-header" style="margin-bottom:8px">
                 <div>
-                  <h3 class="ekb-card-title">📌 同步外脑导航卡到群共享记忆（与 group-memory 零冲突共存）</h3>
-                  <div class="ekb-hint">使用独立标记段 <code>&lt;!-- group-kb:... --&gt;</code>，自动保留群内手写笔记与 <code>group-memory</code> 记忆段落。</div>
+                  <h3 class="ekb-card-title">📌 同步外脑导航卡到群共享记忆（与群记忆 / 任务看板零冲突共存）</h3>
+                  <div class="ekb-hint">使用独立标记段 <code>&lt;!-- group-kb:... --&gt;</code>，自动保留群内手写笔记、<code>group-memory</code> 与 <code>group-task-board</code> 协议段落。</div>
                 </div>
                 <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-action="preview-nav-card" data-room-id="${escapeHtml(effectiveRoomId)}" ${state.navSyncLoading ? "disabled" : ""}>
                   ${state.navSyncLoading ? "检测中..." : "预览导航卡同步"}
@@ -1570,6 +1696,11 @@ export async function mount(root, api) {
                             p.hasGroupMemorySection
                               ? `<span class="ekb-pill ekb-pill-green">✓ 检测到 group-memory 段落 · 安全保留互不覆盖</span>`
                               : `<span class="ekb-pill ekb-pill-muted">未检测到 group-memory 段落</span>`
+                          }
+                          ${
+                            p.hasTaskBoardSection
+                              ? `<span class="ekb-pill ekb-pill-green" data-taskboard-coexist-badge>✓ 检测到 group-task-board 协议段 · 安全保留互不覆盖</span>`
+                              : ""
                           }
                           <span class="ekb-pill ${state.navSyncLiveAvailable ? "ekb-pill-teal" : "ekb-pill-amber"}">
                             ${state.navSyncLiveAvailable ? `实时连接群共享记忆 (v${state.navSyncVersion})` : "离线预览模式（可一键复制粘贴）"}
@@ -1691,6 +1822,14 @@ export async function mount(root, api) {
               <input type="checkbox" name="includeGroupMemory" ${state.hitIncludeGroupMemory ? "checked" : ""} />
               联查群记忆 (含纠错预警)
             </label>
+            ${
+              ov?.taskBoardBridge?.available
+                ? `<label class="ekb-switch">
+              <input type="checkbox" name="includeTaskBoard" ${state.hitIncludeTaskBoard ? "checked" : ""} />
+              联查同群任务看板与暂存稿
+            </label>`
+                : ""
+            }
             <label class="ekb-switch">
               <input type="checkbox" name="recordGaps" ${state.hitRecordGaps ? "checked" : ""} />
               未命中计入缺口
@@ -1724,6 +1863,8 @@ export async function mount(root, api) {
                 ${res.usedEmbeddingModel ? `<span class="ekb-pill ekb-pill-indigo">向量：${escapeHtml(res.usedEmbeddingModel)}</span>` : ""}
                 ${res.usedRerankModel ? `<span class="ekb-pill ekb-pill-indigo">重排：${escapeHtml(res.usedRerankModel)}</span>` : ""}
                 ${res.memoryOverrides?.length ? `<span class="ekb-pill ekb-pill-amber">⚠️ ${res.memoryOverrides.length} 条群记忆校正/规则</span>` : res.memoryHits?.length ? `<span class="ekb-pill ekb-pill-indigo">群记忆关联 ${res.memoryHits.length}</span>` : ""}
+                ${res.taskHits?.length ? `<span class="ekb-pill ekb-pill-teal">同群任务关联 ${res.taskHits.length}</span>` : ""}
+                ${res.stagingHits?.length ? `<span class="ekb-pill ekb-pill-amber">🧪 临时暂存稿 ${res.stagingHits.length}</span>` : ""}
                 ${res.gapRecorded ? `<span class="ekb-pill ekb-pill-amber">已记入知识缺口</span>` : ""}
               </div>
               <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-hit-mcp-preview">
@@ -1774,6 +1915,76 @@ export async function mount(root, api) {
                       <button type="button" class="ekb-btn ekb-btn-sm" data-promote-hit-mem="${idx}">升格为外脑卡</button>
                     </div>
                     <div style="font-size:13px">${escapeHtml(mh.text)}</div>
+                  </div>
+                `,
+                  )
+                  .join("")}
+              </div>
+            `
+                : ""
+            }
+            ${
+              res.taskHits?.length > 0
+                ? `
+              <div class="ekb-task-hits-box" data-task-hits-box>
+                <div class="ekb-row" style="justify-content:space-between">
+                  <strong>📋 同群任务看板关联上下文 (${res.taskHits.length})</strong>
+                  <span class="ekb-hint">只读联查同机 group-task-board · 严格按群隔离 · 无 @ 误唤醒</span>
+                </div>
+                ${res.taskHits
+                  .map(
+                    (tk, idx) => `
+                  <div class="ekb-memory-hit-row">
+                    <div class="ekb-row" style="justify-content:space-between">
+                      <div class="ekb-row">
+                        <span class="ekb-pill ${tk.status === "blocked" ? "ekb-pill-red" : tk.status === "in_progress" ? "ekb-pill-amber" : tk.status === "done" ? "ekb-pill-green" : "ekb-pill-muted"}">#${tk.shortId} · ${escapeHtml(TASK_STATUS_ZH[tk.status] || tk.status)}</span>
+                        <strong>${escapeHtml(tk.title)}</strong>
+                        ${tk.assignee ? `<span class="ekb-hint">负责人：${escapeHtml(tk.assignee)}</span>` : ""}
+                        <span class="ekb-hint">相关度 ${(tk.score * 100).toFixed(0)}%</span>
+                      </div>
+                      <button type="button" class="ekb-btn ekb-btn-sm" data-promote-hit-task="${idx}">沉淀入外脑</button>
+                    </div>
+                    ${tk.progressNote ? `<div style="font-size:12.5px">${escapeHtml(tk.progressNote)}</div>` : ""}
+                    ${
+                      tk.artifacts?.length
+                        ? `<div class="ekb-tags">${tk.artifacts
+                            .slice(0, 4)
+                            .map((a) => `<span class="ekb-tag" title="${escapeHtml(a.path)}">📎 ${escapeHtml(a.label || a.path.split(/[\\/]/u).pop() || a.path)}</span>`)
+                            .join("")}</div>`
+                        : ""
+                    }
+                  </div>
+                `,
+                  )
+                  .join("")}
+              </div>
+            `
+                : ""
+            }
+            ${
+              res.stagingHits?.length > 0
+                ? `
+              <div class="ekb-staging-hits-box" data-staging-hits-box>
+                <div class="ekb-row" style="justify-content:space-between">
+                  <strong>🧪 同群任务临时协作暂存稿（WIP · 非正式定稿）(${res.stagingHits.length})</strong>
+                  <span class="ekb-hint">隔离暂存区 · 不挤占正式 Top-K 与缺口雷达</span>
+                </div>
+                ${res.stagingHits
+                  .map(
+                    (sh, idx) => `
+                  <div class="ekb-memory-hit-row">
+                    <div class="ekb-row" style="justify-content:space-between">
+                      <div class="ekb-row">
+                        <span class="ekb-pill ekb-pill-amber">${sh.taskShortId > 0 ? `WIP · #${sh.taskShortId}` : "WIP · 群共享"}</span>
+                        <strong>[${escapeHtml(sh.shortId)}] ${escapeHtml(sh.title)}</strong>
+                        ${sh.alreadyPromoted ? `<span class="ekb-pill ekb-pill-teal">✓ 已转正</span>` : ""}
+                        <span class="ekb-hint">v${sh.version || 1} · 相关度 ${(sh.score * 100).toFixed(0)}%</span>
+                      </div>
+                      <button type="button" class="ekb-btn ekb-btn-sm" data-promote-hit-staging="${idx}">一键转正</button>
+                    </div>
+                    ${sh.summary ? `<div style="font-size:12.5px">${escapeHtml(sh.summary)}</div>` : ""}
+                    ${sh.filePath ? `<div class="ekb-doc-path">${escapeHtml(sh.filePath)}</div>` : ""}
+                    ${sh.matchedSegment?.snippet && sh.matchedSegment.kind !== "index_card" ? `<pre class="ekb-code" style="margin-top:4px;max-height:96px">${escapeHtml(sh.matchedSegment.snippet)}</pre>` : ""}
                   </div>
                 `,
                   )
@@ -1858,6 +2069,11 @@ export async function mount(root, api) {
                     ${
                       gap.memoryClues?.length
                         ? `<button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-gap-promote-memory="${escapeHtml(gap.id)}">✦ 用群记忆补齐 (${gap.memoryClues.length})</button>`
+                        : ""
+                    }
+                    ${
+                      ov?.taskBoardBridge?.available
+                        ? `<button type="button" class="ekb-btn ekb-btn-sm" data-gap-dispatch-task="${escapeHtml(gap.id)}" title="${ov.taskBoardBridge.mcpRunning ? "通过任务看板本地 MCP 一键创建待补档任务" : "任务看板 MCP 未运行，点击生成可复制的委派建单文案"}">📋 ${escapeHtml(t("gaps.dispatchTask"))}</button>`
                         : ""
                     }
                     <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-gap-fill="${escapeHtml(gap.id)}">+ ${escapeHtml(t("gaps.fill"))}</button>
@@ -2016,6 +2232,7 @@ export async function mount(root, api) {
       url: mcp.url || `http://127.0.0.1:${settings.mcpPort}/mcp`,
       stdioBridgePath: paths.stdioBridgePath,
       hasToken: settings.hasToken,
+      taskBoardAvailable: Boolean(ov?.taskBoardBridge?.available),
     });
 
     return `
@@ -2868,6 +3085,351 @@ export async function mount(root, api) {
     `;
   }
 
+  function renderTaskBoardDrawer() {
+    if (!state.taskDrawerOpen) return "";
+    const ov = state.overview;
+    const kbs = ov?.kbs || [];
+    const tb = ov?.taskBoardBridge || {};
+    const selectedSet = new Set(state.taskSelectedKeys);
+    const stagingSelectedSet = new Set(state.stagingSelectedIds);
+    const isStagingTab = state.taskDrawerTab === "staging";
+    const stagingRoomOptions = [];
+    const seenRoomIds = new Set();
+    for (const r of [...(state.stagingRooms || []), ...(ov?.rooms || [])]) {
+      if (!r?.roomId || seenRoomIds.has(r.roomId)) continue;
+      seenRoomIds.add(r.roomId);
+      stagingRoomOptions.push(r);
+    }
+    const stagingDirDisplay = state.stagingDir || tb.stagingRootDir || "";
+    const stagingCount = state.stagingSummary?.fileCount ?? tb.stagingFileCount ?? 0;
+    const stagingBytes = state.stagingSummary?.totalBytes ?? tb.stagingBytes ?? 0;
+
+    return `
+      <div class="ekb-drawer-backdrop" data-close-drawer="task-board">
+        <div class="ekb-drawer ekb-drawer-wide" data-stop-prop data-taskboard-drawer>
+          <div class="ekb-drawer-head">
+            <div>
+              <strong>📋 任务看板协同（group-task-board · 交付沉淀与临时暂存区）</strong>
+              <div class="ekb-hint">支持只读扫描看板交付产物零复制沉淀，或管理按群隔离的任务临时协作暂存稿（可随时转正拷贝进正式外脑并清理）。</div>
+            </div>
+            <button type="button" class="ekb-btn ekb-btn-sm" data-close-drawer="task-board">关闭</button>
+          </div>
+          <div class="ekb-drawer-body">
+            <div class="ekb-banner ekb-banner-info">
+              <div class="ekb-row">
+                <span class="ekb-pill ekb-pill-teal">看板 ${tb.boardCount || 0} 个</span>
+                <span class="ekb-pill ekb-pill-green">已完成 ${tb.doneTaskCount || 0} · 进行中 ${tb.activeTaskCount || 0}</span>
+                <span class="ekb-pill ekb-pill-amber">🧪 暂存稿 ${tb.stagingFileCount || 0} 份 · ${escapeHtml(formatBytes(tb.stagingBytes || 0))}</span>
+                <span class="ekb-pill ${tb.mcpRunning ? "ekb-pill-green" : "ekb-pill-amber"}">
+                  看板 MCP ${tb.mcpRunning ? `在线 :${tb.mcpPort || ""}` : "离线（只读沉淀照常可用）"}
+                </span>
+              </div>
+              <span class="ekb-hint">自动去重 · 暂存与正式外脑隔离</span>
+            </div>
+
+            <div class="ekb-subtabs" style="margin-bottom:12px">
+              <button type="button" class="ekb-subtab ${!isStagingTab ? "active" : ""}" data-tb-subtab="deliverables">
+                📦 已完成交付沉淀 (${tb.pendingDeliverableCount || 0})
+              </button>
+              <button type="button" class="ekb-subtab ${isStagingTab ? "active" : ""}" data-tb-subtab="staging">
+                🧪 临时协作暂存区 (${tb.stagingFileCount || 0})
+              </button>
+            </div>
+
+            ${
+              !isStagingTab
+                ? `
+            <div class="ekb-toolbar" style="margin-bottom:10px">
+              <select class="ekb-select" data-tb-room>
+                <option value="" ${!state.taskRoomFilter ? "selected" : ""}>全部群聊看板</option>
+                ${(state.taskBoardRooms || [])
+                  .map(
+                    (r) =>
+                      `<option value="${escapeHtml(r.roomId)}" ${state.taskRoomFilter === r.roomId ? "selected" : ""}>${escapeHtml(r.title)}</option>`,
+                  )
+                  .join("")}
+              </select>
+              <select class="ekb-select" data-tb-status>
+                <option value="deliverable" ${state.taskStatusFilter === "deliverable" ? "selected" : ""}>含交付产物 / 已完成</option>
+                <option value="done" ${state.taskStatusFilter === "done" ? "selected" : ""}>仅已完成</option>
+                <option value="active" ${state.taskStatusFilter === "active" ? "selected" : ""}>进行中 / 阻塞 / 待办</option>
+                <option value="all" ${state.taskStatusFilter === "all" ? "selected" : ""}>全部任务</option>
+              </select>
+              <input class="ekb-input ekb-grow" data-tb-search value="${escapeHtml(state.taskSearch)}" placeholder="按任务标题、#编号、负责人或产物路径搜索..." />
+              <label class="ekb-switch">
+                <input type="checkbox" data-tb-only-unpromoted ${state.taskOnlyUnpromoted ? "checked" : ""} />
+                仅未入库
+              </label>
+              <button type="button" class="ekb-btn ekb-btn-sm" data-action="reload-taskboard-list">筛选</button>
+            </div>
+
+            ${
+              state.taskLoading
+                ? `<div class="ekb-empty" style="padding:24px">正在只读扫描任务看板交付产物...</div>`
+                : state.taskDeliverables.length === 0
+                  ? `<div class="ekb-empty" style="padding:24px">当前筛选条件下暂无待沉淀的任务交付（可取消勾选「仅未入库」查看历史已入库记录）</div>`
+                  : `
+                <div class="ekb-doc-list" style="margin-bottom:14px">
+                  ${state.taskDeliverables
+                    .map((item) => {
+                      const key = `${item.roomId}::${item.id}`;
+                      const checked = selectedSet.has(key);
+                      const statusPill =
+                        item.status === "done"
+                          ? "ekb-pill-green"
+                          : item.status === "blocked"
+                            ? "ekb-pill-red"
+                            : item.status === "in_progress"
+                              ? "ekb-pill-amber"
+                              : "ekb-pill-muted";
+                      return `
+                        <label class="ekb-mem-item ${checked ? "selected" : ""}" data-tb-item="${escapeHtml(key)}">
+                          <input type="checkbox" data-tb-select="${escapeHtml(key)}" ${checked ? "checked" : ""} />
+                          <div style="flex:1;min-width:0">
+                            <div class="ekb-row" style="margin-bottom:4px">
+                              <span class="ekb-pill ${statusPill}">#${item.shortId} · ${escapeHtml(TASK_STATUS_ZH[item.status] || item.status)}</span>
+                              <span class="ekb-pill ekb-pill-muted">${escapeHtml(item.roomTitle)}</span>
+                              ${item.assignee ? `<span class="ekb-hint">负责人：${escapeHtml(item.assignee)}</span>` : ""}
+                              ${item.alreadyInKb ? `<span class="ekb-pill ekb-pill-teal" data-tb-already-badge>✓ 已入库</span>` : `<span class="ekb-pill ekb-pill-indigo">待沉淀</span>`}
+                            </div>
+                            <div style="font-size:13.5px;font-weight:700">${escapeHtml(item.title)}</div>
+                            ${item.progressNote ? `<div class="ekb-hint" style="margin-top:3px">进展：${escapeHtml(item.progressNote)}</div>` : ""}
+                            ${item.detailExcerpt ? `<div style="font-size:12.5px;color:var(--ekb-text-muted);margin-top:3px">${escapeHtml(item.detailExcerpt)}${item.detail && item.detail.length > 260 ? "…" : ""}</div>` : ""}
+                            ${
+                              item.artifacts?.length
+                                ? `<div class="ekb-tb-artifacts">
+                                    ${item.artifacts
+                                      .map(
+                                        (art) => `
+                                      <div class="ekb-tb-art-row">
+                                        <span class="ekb-preview-path" title="${escapeHtml(art.path)}">📎 ${escapeHtml(art.label ? `${art.label}: ` : "")}${escapeHtml(art.path)}</span>
+                                        ${
+                                          art.alreadyInKb
+                                            ? `<span class="ekb-pill ekb-pill-teal">已入库</span>`
+                                            : art.isUrl || art.existsLocal
+                                              ? `<span class="ekb-pill ekb-pill-indigo">零复制建卡</span>`
+                                              : `<span class="ekb-pill ekb-pill-amber">仅路径登记</span>`
+                                        }
+                                      </div>
+                                    `,
+                                      )
+                                      .join("")}
+                                  </div>`
+                                : ""
+                            }
+                          </div>
+                        </label>
+                      `;
+                    })
+                    .join("")}
+                </div>
+              `
+            }
+
+            <div class="ekb-inline-panel">
+              <div class="ekb-row">
+                <div class="ekb-field ekb-grow">
+                  <label class="ekb-label">沉淀至目标知识库</label>
+                  <select class="ekb-select" data-tb-target-kb>
+                    ${kbs
+                      .map(
+                        (k) =>
+                          `<option value="${escapeHtml(k.id)}" ${k.id === (state.taskPromoteKbId || state.selectedKbId) ? "selected" : ""}>${escapeHtml(k.name)}</option>`,
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                <div class="ekb-field ekb-grow">
+                  <label class="ekb-label">附加标签（逗号分隔，可选）</label>
+                  <input class="ekb-input" data-tb-promote-tags value="${escapeHtml(state.taskPromoteTags)}" placeholder="例如：迭代交付, 架构方案" />
+                </div>
+              </div>
+              <label class="ekb-switch">
+                <input type="checkbox" data-tb-include-summary ${state.taskIncludeSummary ? "checked" : ""} />
+                任务包含详细结论时同时生成任务总结卡并自动 <code>[[wikilinks]]</code> 互链所有交付产物
+              </label>
+            </div>
+            `
+                : `
+            <div data-tb-staging-panel>
+              <div class="ekb-toolbar" style="margin-bottom:10px">
+                <select class="ekb-select" data-staging-room>
+                  <option value="" ${!state.stagingRoomFilter ? "selected" : ""}>全部群聊暂存区</option>
+                  ${stagingRoomOptions
+                    .map(
+                      (r) =>
+                        `<option value="${escapeHtml(r.roomId)}" ${state.stagingRoomFilter === r.roomId ? "selected" : ""}>${escapeHtml(r.title)}</option>`,
+                    )
+                    .join("")}
+                </select>
+                <input class="ekb-input ekb-grow" data-staging-search value="${escapeHtml(state.stagingSearch)}" placeholder="按暂存稿标题、文件名、#任务号或正文搜索..." />
+                <button type="button" class="ekb-btn ekb-btn-sm" data-action="reload-staging-list">筛选</button>
+                <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-indigo" data-action="toggle-new-staging">
+                  ${state.stagingNewOpen ? "收起新建" : "+ 新建暂存草稿"}
+                </button>
+              </div>
+
+              <div class="ekb-staging-path-bar">
+                <div style="min-width:0;flex:1">
+                  <div class="ekb-row" style="gap:6px;margin-bottom:2px">
+                    <strong style="font-size:12px">隔离暂存目录（按群懒创建 · 绝不污染正式知识库）</strong>
+                    <span class="ekb-pill ekb-pill-amber">${stagingCount} 份 · ${escapeHtml(formatBytes(stagingBytes))}</span>
+                  </div>
+                  <div class="ekb-doc-path" title="${escapeHtml(stagingDirDisplay)}">${escapeHtml(stagingDirDisplay || "首次写入时按群自动创建")}</div>
+                </div>
+                ${stagingDirDisplay ? `<button type="button" class="ekb-btn ekb-btn-sm" data-copy-text="${escapeHtml(stagingDirDisplay)}">复制路径</button>` : ""}
+              </div>
+
+              ${
+                state.stagingNewOpen
+                  ? `
+                <form class="ekb-inline-panel" data-form="create-staging-draft" style="margin-bottom:12px">
+                  <div class="ekb-row" style="margin-bottom:8px">
+                    <div class="ekb-field ekb-grow">
+                      <label class="ekb-label">所属群聊</label>
+                      <select class="ekb-select" name="roomId" required>
+                        ${stagingRoomOptions
+                          .map(
+                            (r) =>
+                              `<option value="${escapeHtml(r.roomId)}" ${r.roomId === state.stagingNewDraft.roomId ? "selected" : ""}>${escapeHtml(r.title)}</option>`,
+                          )
+                          .join("")}
+                      </select>
+                    </div>
+                    <div class="ekb-field" style="width:130px">
+                      <label class="ekb-label">关联任务 #编号</label>
+                      <input class="ekb-input" name="taskShortId" type="number" min="0" value="${escapeHtml(state.stagingNewDraft.taskShortId)}" placeholder="留空=群共享" />
+                    </div>
+                    <div class="ekb-field ekb-grow">
+                      <label class="ekb-label">文件名（如 draft.md）</label>
+                      <input class="ekb-input" name="fileName" value="${escapeHtml(state.stagingNewDraft.fileName)}" placeholder="task-notes.md" required />
+                    </div>
+                  </div>
+                  <div class="ekb-row" style="margin-bottom:8px">
+                    <div class="ekb-field ekb-grow">
+                      <label class="ekb-label">草稿标题（可选，留空自动从首行提取）</label>
+                      <input class="ekb-input" name="title" value="${escapeHtml(state.stagingNewDraft.title)}" placeholder="例如：网关灰度压测临时排查记录" />
+                    </div>
+                    <div class="ekb-field ekb-grow">
+                      <label class="ekb-label">协作备注（可选）</label>
+                      <input class="ekb-input" name="notes" value="${escapeHtml(state.stagingNewDraft.notes)}" placeholder="待评审事项或协同分工" />
+                    </div>
+                  </div>
+                  <div class="ekb-field" style="margin-bottom:8px">
+                    <label class="ekb-label">草稿正文（支持 Markdown / JSON / 文本，自动全文分块可被同群检索）</label>
+                    <textarea class="ekb-textarea" name="content" rows="4" required placeholder="# 临时协作草案&#10;&#10;记录多 Agent 或成员协作中的中间结论...">${escapeHtml(state.stagingNewDraft.content)}</textarea>
+                  </div>
+                  <div class="ekb-row" style="justify-content:flex-end">
+                    <button type="button" class="ekb-btn ekb-btn-sm" data-action="toggle-new-staging">取消</button>
+                    <button type="submit" class="ekb-btn ekb-btn-sm ekb-btn-primary">写入临时暂存区</button>
+                  </div>
+                </form>
+              `
+                  : ""
+              }
+
+              ${
+                state.stagingLoading
+                  ? `<div class="ekb-empty" style="padding:24px">正在读取临时协作暂存区...</div>`
+                  : state.stagingItems.length === 0
+                    ? `<div class="ekb-empty" style="padding:24px">当前暂无临时协作暂存稿。Agent 可调用 MCP <code>kb_task_staging(action="write")</code> 写入任务中间产物，也可点击上方「+ 新建暂存草稿」。</div>`
+                    : `
+                  <div class="ekb-doc-list" style="margin-bottom:14px">
+                    ${state.stagingItems
+                      .map((item) => {
+                        const checked = stagingSelectedSet.has(item.docId);
+                        const taskStatusPill =
+                          item.taskStatus === "done"
+                            ? "ekb-pill-green"
+                            : item.taskStatus === "blocked"
+                              ? "ekb-pill-red"
+                              : item.taskStatus === "in_progress"
+                                ? "ekb-pill-amber"
+                                : "ekb-pill-muted";
+                        return `
+                          <div class="ekb-mem-item ${checked ? "selected" : ""}" data-staging-item="${escapeHtml(item.docId)}">
+                            <input type="checkbox" data-staging-select="${escapeHtml(item.docId)}" ${checked ? "checked" : ""} style="margin-top:3px" />
+                            <div style="flex:1;min-width:0">
+                              <div class="ekb-row" style="justify-content:space-between;margin-bottom:4px">
+                                <div class="ekb-row">
+                                  <span class="ekb-pill ekb-pill-amber">${item.taskShortId > 0 ? `#${item.taskShortId}` : "群共享"}</span>
+                                  ${item.taskStatus ? `<span class="ekb-pill ${taskStatusPill}">${escapeHtml(TASK_STATUS_ZH[item.taskStatus] || item.taskStatus)}</span>` : ""}
+                                  <span class="ekb-pill ekb-pill-muted">${escapeHtml(item.roomTitle || item.roomId?.slice(0, 8) || "")}</span>
+                                  <span class="ekb-tag">v${item.version || 1}</span>
+                                  <span class="ekb-hint">${escapeHtml(formatBytes(item.fileSize || 0))}</span>
+                                  ${item.alreadyPromoted ? `<span class="ekb-pill ekb-pill-teal" data-staging-promoted-badge>✓ 已转正</span>` : ""}
+                                </div>
+                                <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-danger" data-staging-delete="${escapeHtml(item.docId)}">删除</button>
+                              </div>
+                              <div style="font-size:13.5px;font-weight:700">[${escapeHtml(item.shortId)}] ${escapeHtml(item.title)}</div>
+                              ${item.summary ? `<div style="font-size:12.5px;color:var(--ekb-text-muted);margin-top:3px">${escapeHtml(item.summary)}</div>` : ""}
+                              ${item.filePath ? `<div class="ekb-doc-path" style="margin-top:4px" title="${escapeHtml(item.filePath)}">${escapeHtml(item.filePath)}</div>` : ""}
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                `
+              }
+
+              <div class="ekb-inline-panel">
+                <div class="ekb-row">
+                  <div class="ekb-field ekb-grow">
+                    <label class="ekb-label">转正至目标正式知识库（自动拷贝至正式 vault/，清理暂存不影响定稿）</label>
+                    <select class="ekb-select" data-staging-target-kb>
+                      ${kbs
+                        .map(
+                          (k) =>
+                            `<option value="${escapeHtml(k.id)}" ${k.id === (state.stagingPromoteKbId || state.selectedKbId) ? "selected" : ""}>${escapeHtml(k.name)}</option>`,
+                        )
+                        .join("")}
+                    </select>
+                  </div>
+                  <div class="ekb-field ekb-grow">
+                    <label class="ekb-label">转正附加标签（逗号分隔，可选）</label>
+                    <input class="ekb-input" data-staging-promote-tags value="${escapeHtml(state.stagingPromoteTags)}" placeholder="例如：评审定稿, 架构方案" />
+                  </div>
+                </div>
+                <label class="ekb-switch">
+                  <input type="checkbox" data-staging-remove-after ${state.stagingRemoveAfterPromote ? "checked" : ""} />
+                  转正拷贝入正式库后同时清理该暂存副本
+                </label>
+              </div>
+            </div>
+            `
+            }
+          </div>
+          <div class="ekb-drawer-foot" style="justify-content:space-between">
+            ${
+              isStagingTab
+                ? `
+              <button type="button" class="ekb-btn ekb-btn-sm" data-action="cleanup-completed-staging" title="仅清理任务看板中已标记为已完成/已取消任务的临时草稿，不影响正式库已转正文件">
+                🧹 清理已完成任务草稿
+              </button>
+              <div class="ekb-row">
+                <button type="button" class="ekb-btn" data-close-drawer="task-board">关闭</button>
+                <button type="button" class="ekb-btn ekb-btn-primary" data-action="commit-staging-promote" ${state.stagingSelectedIds.length === 0 ? "disabled" : ""}>
+                  转正到正式外脑 (${state.stagingSelectedIds.length} 项)
+                </button>
+              </div>
+            `
+                : `
+              <span></span>
+              <div class="ekb-row">
+                <button type="button" class="ekb-btn" data-close-drawer="task-board">关闭</button>
+                <button type="button" class="ekb-btn ekb-btn-primary" data-action="commit-taskboard-promote" ${state.taskSelectedKeys.length === 0 ? "disabled" : ""}>
+                  一键沉淀入外脑 (${state.taskSelectedKeys.length} 项任务)
+                </button>
+              </div>
+            `
+            }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function render() {
     if (disposed) return;
     const contentHtml = !state.overview
@@ -2897,6 +3459,7 @@ export async function mount(root, api) {
         ${renderDetailDrawer()}
         ${renderImportDrawer()}
         ${renderMemoryDrawer()}
+        ${renderTaskBoardDrawer()}
         <div class="ekb-toast" data-ekb-toast ${state.toast ? "" : "hidden"}>${escapeHtml(state.toast || "")}</div>
       </div>
     `;
@@ -2975,6 +3538,83 @@ export async function mount(root, api) {
           openImportDrawer("assist");
         } else if (act === "open-memory-drawer") {
           openMemoryDrawer();
+        } else if (act === "open-taskboard-drawer") {
+          openTaskBoardDrawer();
+        } else if (act === "reload-taskboard-list") {
+          await loadTaskDeliverables();
+        } else if (act === "reload-staging-list") {
+          await loadTaskStagingItems();
+        } else if (act === "toggle-new-staging") {
+          state.stagingNewOpen = !state.stagingNewOpen;
+          if (state.stagingNewOpen && !state.stagingNewDraft.roomId && (state.stagingRooms.length || state.overview?.rooms?.length)) {
+            state.stagingNewDraft.roomId = state.stagingRooms[0]?.roomId || state.overview.rooms[0]?.roomId || "";
+          }
+          render();
+        } else if (act === "cleanup-completed-staging") {
+          try {
+            const res = await invoke("taskBoard.stagingCleanup", {
+              roomId: state.stagingRoomFilter || "",
+              cleanupCompleted: true,
+            });
+            await loadTaskStagingItems();
+            await refreshOverview({ reloadDocs: false });
+            showToast(
+              res.removedCount > 0
+                ? `已清理 ${res.removedCount} 份已完成任务草稿（释放 ${formatBytes(res.freedBytes || 0)}，正式库已转正文件不受影响）`
+                : "当前没有可清理的已完成任务草稿",
+            );
+          } catch (err) {
+            setError(err);
+          }
+        } else if (act === "commit-staging-promote") {
+          if (!state.stagingSelectedIds.length) {
+            setError("请至少勾选 1 份暂存草稿");
+            return;
+          }
+          try {
+            const targetKbId = state.stagingPromoteKbId || state.selectedKbId || state.overview?.kbs?.[0]?.id;
+            const res = await invoke("taskBoard.stagingPromote", {
+              docIds: state.stagingSelectedIds,
+              kbId: targetKbId,
+              tags: state.stagingPromoteTags,
+              removeStaging: state.stagingRemoveAfterPromote,
+              autoEmbed: Boolean(state.overview?.defaultEmbedding),
+            });
+            state.stagingSelectedIds = [];
+            state.selectedKbId = targetKbId || state.selectedKbId;
+            await loadTaskStagingItems();
+            await refreshOverview();
+            showToast(
+              `已转正 ${res.promotedCount} 份暂存稿到正式外脑（独立拷贝入 vault/）${res.removedStagingCount ? `，并清理 ${res.removedStagingCount} 份临时副本` : ""}`,
+            );
+          } catch (err) {
+            setError(err);
+          }
+        } else if (act === "commit-taskboard-promote") {
+          const selectedSet = new Set(state.taskSelectedKeys);
+          const chosen = state.taskDeliverables.filter((item) => selectedSet.has(`${item.roomId}::${item.id}`));
+          if (!chosen.length) {
+            setError("请至少勾选 1 项任务交付");
+            return;
+          }
+          try {
+            const res = await invoke("taskBoard.promoteDeliverables", {
+              kbId: state.taskPromoteKbId || state.selectedKbId,
+              items: chosen,
+              tags: state.taskPromoteTags,
+              includeTaskSummary: state.taskIncludeSummary,
+              autoEmbed: Boolean(state.overview?.defaultEmbedding),
+            });
+            state.taskDrawerOpen = false;
+            state.taskSelectedKeys = [];
+            state.selectedKbId = state.taskPromoteKbId || state.selectedKbId;
+            await refreshOverview();
+            showToast(
+              `已沉淀 ${res.createdCount} 张外脑索引卡${res.skippedCount ? `（去重跳过 ${res.skippedCount} 项）` : ""}`,
+            );
+          } catch (err) {
+            setError(err);
+          }
         } else if (act === "preview-local-folder") {
           await previewLocalFolderDraft();
         } else if (act === "folder-select-all" || act === "folder-select-none") {
@@ -3451,7 +4091,84 @@ export async function mount(root, api) {
       });
     });
 
+    // Promote a task hit directly from Hit Test results
+    root.querySelectorAll("[data-promote-hit-task]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.getAttribute("data-promote-hit-task"));
+        const tk = state.hitResult?.taskHits?.[idx];
+        if (!tk) return;
+        try {
+          const res = await invoke("taskBoard.promoteDeliverables", {
+            kbId: state.selectedKbId || state.overview?.kbs?.[0]?.id,
+            items: [tk],
+            includeTaskSummary: true,
+            autoEmbed: Boolean(state.overview?.defaultEmbedding),
+          });
+          await refreshOverview({ reloadDocs: false });
+          showToast(
+            res.createdCount > 0
+              ? `已将任务 #${tk.shortId} 沉淀为 ${res.createdCount} 张外脑索引卡`
+              : `任务 #${tk.shortId} 的交付产物已在知识库中`,
+          );
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
+    // Promote a staging hit directly from Hit Test results
+    root.querySelectorAll("[data-promote-hit-staging]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.getAttribute("data-promote-hit-staging"));
+        const sh = state.hitResult?.stagingHits?.[idx];
+        if (!sh) return;
+        btn.disabled = true;
+        try {
+          const res = await invoke("taskBoard.stagingPromote", {
+            docIds: [sh.docId],
+            kbId: state.selectedKbId || state.overview?.kbs?.[0]?.id,
+            autoEmbed: Boolean(state.overview?.defaultEmbedding),
+          });
+          sh.alreadyPromoted = true;
+          await refreshOverview({ reloadDocs: true });
+          showToast(`已将暂存稿 [${sh.shortId}] 拷贝转正为正式外脑索引卡 (+${res.promotedCount})`);
+        } catch (err) {
+          setError(err);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
     // Knowledge gap radar actions
+    root.querySelectorAll("[data-gap-dispatch-task]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const gapId = btn.getAttribute("data-gap-dispatch-task");
+        const gap = (state.overview?.openGaps || []).find((g) => g.id === gapId);
+        if (!gap) return;
+        btn.disabled = true;
+        try {
+          const res = await invoke("taskBoard.dispatchGap", {
+            gapId: gap.id,
+            roomId: gap.roomId || state.selectedRoomId || "",
+            kbId: state.selectedKbId || state.overview?.kbs?.[0]?.id || "",
+          });
+          if (res.ok) {
+            await refreshOverview({ reloadDocs: false });
+            showToast(res.message || `已在任务看板创建补档任务 #${res.shortId || ""}`);
+          } else {
+            if (res.fallbackPrompt) {
+              await copyToClipboard(res.fallbackPrompt);
+            }
+            showToast(res.message || "已复制任务看板委派建单文案");
+          }
+        } catch (err) {
+          setError(err);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
     root.querySelectorAll("[data-gap-promote-memory]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const gapId = btn.getAttribute("data-gap-promote-memory");
@@ -3665,6 +4382,7 @@ export async function mount(root, api) {
           state.importOpen = false;
         }
         if (which === "memory") state.memoryDrawerOpen = false;
+        if (which === "task-board") state.taskDrawerOpen = false;
         render();
       });
     });
@@ -3863,6 +4581,148 @@ export async function mount(root, api) {
       });
     }
 
+    // Task Board drawer subtabs & staging controls
+    root.querySelectorAll("[data-tb-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.getAttribute("data-tb-subtab") === "staging" ? "staging" : "deliverables";
+        if (state.taskDrawerTab === nextTab) return;
+        state.taskDrawerTab = nextTab;
+        if (nextTab === "staging") {
+          void loadTaskStagingItems();
+        } else {
+          void loadTaskDeliverables();
+        }
+      });
+    });
+    const stagingRoomEl = root.querySelector("[data-staging-room]");
+    if (stagingRoomEl) {
+      stagingRoomEl.addEventListener("change", () => {
+        state.stagingRoomFilter = stagingRoomEl.value;
+        void loadTaskStagingItems();
+      });
+    }
+    const stagingSearchEl = root.querySelector("[data-staging-search]");
+    if (stagingSearchEl) {
+      stagingSearchEl.addEventListener("input", () => {
+        state.stagingSearch = stagingSearchEl.value;
+      });
+      stagingSearchEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void loadTaskStagingItems();
+        }
+      });
+    }
+    root.querySelectorAll("[data-staging-select]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const docId = cb.getAttribute("data-staging-select");
+        const set = new Set(state.stagingSelectedIds);
+        if (cb.checked) set.add(docId);
+        else set.delete(docId);
+        state.stagingSelectedIds = [...set];
+        render();
+      });
+    });
+    const stagingTargetKbEl = root.querySelector("[data-staging-target-kb]");
+    if (stagingTargetKbEl) {
+      stagingTargetKbEl.addEventListener("change", () => {
+        state.stagingPromoteKbId = stagingTargetKbEl.value;
+      });
+    }
+    const stagingTagsEl = root.querySelector("[data-staging-promote-tags]");
+    if (stagingTagsEl) {
+      stagingTagsEl.addEventListener("input", () => {
+        state.stagingPromoteTags = stagingTagsEl.value;
+      });
+    }
+    const stagingRemoveAfterEl = root.querySelector("[data-staging-remove-after]");
+    if (stagingRemoveAfterEl) {
+      stagingRemoveAfterEl.addEventListener("change", () => {
+        state.stagingRemoveAfterPromote = stagingRemoveAfterEl.checked;
+      });
+    }
+    root.querySelectorAll("[data-staging-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (btn.dataset.confirmed !== "1") {
+          btn.dataset.confirmed = "1";
+          btn.textContent = "确认?";
+          return;
+        }
+        const docId = btn.getAttribute("data-staging-delete");
+        try {
+          await invoke("taskBoard.stagingCleanup", { docIds: [docId] });
+          await loadTaskStagingItems();
+          await refreshOverview({ reloadDocs: false });
+          showToast("已删除该临时暂存稿");
+        } catch (err) {
+          setError(err);
+        }
+      });
+    });
+
+    // Task Board deliverable promote drawer controls
+    const tbRoomEl = root.querySelector("[data-tb-room]");
+    if (tbRoomEl) {
+      tbRoomEl.addEventListener("change", () => {
+        state.taskRoomFilter = tbRoomEl.value;
+        void loadTaskDeliverables();
+      });
+    }
+    const tbStatusEl = root.querySelector("[data-tb-status]");
+    if (tbStatusEl) {
+      tbStatusEl.addEventListener("change", () => {
+        state.taskStatusFilter = tbStatusEl.value;
+        void loadTaskDeliverables();
+      });
+    }
+    const tbSearchEl = root.querySelector("[data-tb-search]");
+    if (tbSearchEl) {
+      tbSearchEl.addEventListener("input", () => {
+        state.taskSearch = tbSearchEl.value;
+      });
+      tbSearchEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void loadTaskDeliverables();
+        }
+      });
+    }
+    const tbOnlyUnpromotedEl = root.querySelector("[data-tb-only-unpromoted]");
+    if (tbOnlyUnpromotedEl) {
+      tbOnlyUnpromotedEl.addEventListener("change", () => {
+        state.taskOnlyUnpromoted = tbOnlyUnpromotedEl.checked;
+        void loadTaskDeliverables();
+      });
+    }
+    root.querySelectorAll("[data-tb-select]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const key = cb.getAttribute("data-tb-select");
+        const set = new Set(state.taskSelectedKeys);
+        if (cb.checked) set.add(key);
+        else set.delete(key);
+        state.taskSelectedKeys = [...set];
+        render();
+      });
+    });
+    const tbTargetKbEl = root.querySelector("[data-tb-target-kb]");
+    if (tbTargetKbEl) {
+      tbTargetKbEl.addEventListener("change", () => {
+        state.taskPromoteKbId = tbTargetKbEl.value;
+      });
+    }
+    const tbTagsEl = root.querySelector("[data-tb-promote-tags]");
+    if (tbTagsEl) {
+      tbTagsEl.addEventListener("input", () => {
+        state.taskPromoteTags = tbTagsEl.value;
+      });
+    }
+    const tbIncludeSummaryEl = root.querySelector("[data-tb-include-summary]");
+    if (tbIncludeSummaryEl) {
+      tbIncludeSummaryEl.addEventListener("change", () => {
+        state.taskIncludeSummary = tbIncludeSummaryEl.checked;
+      });
+    }
+
     // Dropzones & file inputs
     root.querySelectorAll("[data-file-input]").forEach((input) => {
       input.addEventListener("change", () => {
@@ -4052,6 +4912,9 @@ export async function mount(root, api) {
             state.hitTopK = Number(fd.get("topK") || 6);
             state.hitUseRerank = fd.get("useRerank") === "on";
             state.hitIncludeGroupMemory = fd.get("includeGroupMemory") === "on";
+            state.hitIncludeTaskBoard = state.overview?.taskBoardBridge?.available
+              ? fd.get("includeTaskBoard") === "on"
+              : false;
             state.hitRecordGaps = fd.get("recordGaps") === "on";
             state.hitQuery = String(fd.get("query") || "").trim();
             state.hitIntent = String(fd.get("intent") || "").trim();
@@ -4071,6 +4934,8 @@ export async function mount(root, api) {
               minScore: Number(state.hitMinScore || 0.05),
               useRerank: state.hitUseRerank,
               includeGroupMemory: state.hitIncludeGroupMemory,
+              includeTaskBoard: state.hitIncludeTaskBoard,
+              includeStaging: state.hitIncludeTaskBoard,
               intent: state.hitIntent,
               tags: tagsArr,
               ext: state.hitExt,
@@ -4081,6 +4946,34 @@ export async function mount(root, api) {
             } else {
               render();
             }
+          } else if (kind === "create-staging-draft") {
+            const roomId = String(fd.get("roomId") || state.stagingRoomFilter || "").trim();
+            const rawTaskId = String(fd.get("taskShortId") || "").trim();
+            const fileName = String(fd.get("fileName") || "").trim();
+            const title = String(fd.get("title") || "").trim();
+            const content = String(fd.get("content") || "");
+            const notes = String(fd.get("notes") || "").trim();
+            const res = await invoke("taskBoard.stagingWrite", {
+              roomId,
+              taskShortId: rawTaskId ? Number(rawTaskId) : 0,
+              fileName,
+              title,
+              content,
+              notes,
+              actor: "human",
+            });
+            state.stagingNewOpen = false;
+            state.stagingNewDraft = {
+              roomId,
+              taskShortId: "",
+              fileName: "",
+              title: "",
+              content: "",
+              notes: "",
+            };
+            await loadTaskStagingItems();
+            await refreshOverview({ reloadDocs: false });
+            showToast(`已写入暂存稿：${res.fileName}（${formatBytes(res.bytes || 0)}）`);
           } else if (kind === "save-model") {
             const payload = {
               id: String(fd.get("id") || "") || undefined,
@@ -4131,12 +5024,13 @@ export async function mount(root, api) {
   const onKeyDown = (e) => {
     if (disposed) return;
     if (e.key === "Escape") {
-      if (state.detailDoc || state.importOpen || state.memoryDrawerOpen) {
+      if (state.detailDoc || state.importOpen || state.memoryDrawerOpen || state.taskDrawerOpen) {
         if (state.importOpen && state.importMode === "quick") syncQuickDraftFromDom();
         state.detailDoc = null;
         state.detailEditDraft = null;
         state.importOpen = false;
         state.memoryDrawerOpen = false;
+        state.taskDrawerOpen = false;
         render();
       }
       return;

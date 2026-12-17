@@ -267,3 +267,68 @@
   justify-content: space-between;
   gap: 5px;
 }
+
+/* v1.3.0 Group Task Board Collaboration Compact Styles */
+
+.ekb-side-task-alert {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(13, 148, 136, 0.36);
+  background: var(--ekbs-accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.ekb-side-tb-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--ekbs-border);
+  background: transparent;
+}
+
+.ekb-side-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--ekbs-accent);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ekb-side-link-btn:hover {
+  text-decoration: underline;
+}
+
+.ekb-side-staging-alert {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1.5px dashed rgba(217, 119, 6, 0.54);
+  background: var(--ekbs-amber-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.ekb-side-staging-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  border: 1px dashed rgba(217, 119, 6, 0.48);
+  background: var(--ekbs-amber-soft);
+}

@@ -46,6 +46,7 @@ const OVERRIDE_KINDS = new Set(["correction", "rule", "decision"]);
 const KB_MARKER_PREFIX = "<!-- group-kb:";
 const KB_MARKER_END = `${KB_MARKER_PREFIX}end -->`;
 const GROUP_MEMORY_MARKER_PREFIX = "<!-- group-memory:";
+const GROUP_TASK_BOARD_MARKER_START = "<!-- group-task-board:start -->";
 
 function sha256Hex(text) {
   return createHash("sha256").update(String(text || "")).digest("hex");
@@ -659,6 +660,7 @@ export function projectKbNavCard({
   const content = String(currentContent ?? "");
   const safeLimit = Number.isInteger(limit) && limit >= 1024 && limit <= 262144 ? limit : 4096;
   const hasGroupMemorySection = content.includes(GROUP_MEMORY_MARKER_PREFIX);
+  const hasTaskBoardSection = content.includes(GROUP_TASK_BOARD_MARKER_START);
 
   const split = splitKbNavSection(content, roomId);
   if (split.edited) {
@@ -668,6 +670,7 @@ export function projectKbNavCard({
       message:
         "群共享记忆中的外脑导航段落已被手工修改，为避免覆盖你的编辑，请先清理 <!-- group-kb:... --> 标记后再重试。",
       hasGroupMemorySection,
+      hasTaskBoardSection,
       hasExistingKbSection: true,
       limit: safeLimit,
       currentBytes: Buffer.byteLength(content, "utf8"),
@@ -696,6 +699,7 @@ export function projectKbNavCard({
       limit: safeLimit,
       changed: next !== content,
       hasGroupMemorySection,
+      hasTaskBoardSection,
       hasExistingKbSection: split.found,
     };
   }
@@ -710,6 +714,7 @@ export function projectKbNavCard({
     limit: safeLimit,
     changed: next !== content,
     hasGroupMemorySection,
+    hasTaskBoardSection,
     hasExistingKbSection: split.found,
   };
 }

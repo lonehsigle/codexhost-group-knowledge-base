@@ -93,11 +93,11 @@ export function parseOutlineEditorText(text) {
     });
 }
 
-export function buildGroupBrainProtocol({ roomId = "", roomTitle = "" } = {}) {
+export function buildGroupBrainProtocol({ roomId = "", roomTitle = "", taskBoardAvailable = false } = {}) {
   const scopeHint = roomId
     ? `当前群聊 roomId 为 \`${roomId}\`${roomTitle ? `（${roomTitle}）` : ""}，调用外脑工具时优先传 \`roomId: "${roomId}"\`。`
     : "调用外脑工具时传入当前群聊的 `roomId` 或 `threadId` 自动定位本群挂载的知识库。";
-  return [
+  const lines = [
     "## 外脑知识库协作规范（External Brain MCP）",
     `1. ${scopeHint}`,
     "2. 遇到规范、架构、历史资料、PDF 手册、文件夹目录或项目背景问题时，先调用 `kb_search(query, intent/tags)` 查询外脑索引卡（注意同时查看返回的知识库 Context 指引与「⚠️ 群记忆最新校正/规则」，如有冲突优先遵循最新群记忆校正），必要时用 `kb_list()` 查看已挂载的知识库。",
@@ -105,7 +105,13 @@ export function buildGroupBrainProtocol({ roomId = "", roomTitle = "" } = {}) {
     "   - 若为 Markdown/纯文本，可调用 `kb_read_content(doc, heading/startLine)` 获取带行号的局部正文；",
     "   - 若为未解析的 PDF/二进制原件，直接用自身文件/PDF 阅读能力打开返回的 `filePath` 并参考页码提示定位。",
     "4. **双轨沉淀分工**：长文档、目录索引、SOP 或补齐 `kb_get_gaps()` 缺口调用 `kb_upsert_index(...)` 沉淀进外脑；一句话高频红线、最新纠错或短期状态请在群内按 `规则：` / `决策：` / `纠错：` 格式输出，方便增强记忆库（`group-memory`）提炼并注入群共享记忆。",
-  ].join("\n");
+  ];
+  if (taskBoardAvailable) {
+    lines.push(
+      "5. **与任务看板（`group-task-board`）协同闭环**：`kb_search` 会同步附带本群相关进行中/已完成任务、产物路径及本群临时协作暂存稿（无 `@` 前缀）；协作过程产生的中间调研稿、长分析或交接草稿，优先调用 `kb_task_staging(action=\"write\", roomId, taskShortId, ...)` 写入本群隔离暂存目录（可将返回路径挂到任务 `artifacts`）；任务完结后调用 `kb_task_staging(action=\"promote\")` 或 `kb_upsert_index(...)` 将长期价值文档转正入正式外脑并按需 `cleanup` 清理草稿；涉及成员汇报时切勿随意加 `@` 前缀。",
+    );
+  }
+  return lines.join("\n");
 }
 
 export function buildMcpSnippets({
@@ -116,6 +122,7 @@ export function buildMcpSnippets({
   hasToken = false,
   roomId = "",
   roomTitle = "",
+  taskBoardAvailable = false,
   serverName = "external-brain-kb",
 } = {}) {
   const effectiveUrl = roomUrl || kbUrl || url;
@@ -166,7 +173,7 @@ export function buildMcpSnippets({
     claude,
     json: json || `{\n  "mcpServers": {\n    "${serverName}": {\n      "url": "${effectiveUrl}"${jsonHeaders}\n    }\n  }\n}`,
     stdio,
-    protocol: buildGroupBrainProtocol({ roomId, roomTitle }),
+    protocol: buildGroupBrainProtocol({ roomId, roomTitle, taskBoardAvailable }),
   };
 }
 

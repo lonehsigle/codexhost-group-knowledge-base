@@ -12,6 +12,7 @@ import {
   cleanJson,
   copyToClipboard,
   escapeHtml,
+  formatBytes,
   readGroupSharedMemory,
   writeGroupSharedMemory,
 } from "../shared/format.mjs";
@@ -81,16 +82,18 @@ function observeHostAppearance(doc, onChange) {
   return () => observer.disconnect();
 }
 
-function mountRightSidebarView({ root, invoke, initialSessionId }) {
+function mountRightSidebarView({ root, invoke, initialSessionId, initialParams = null, openRightSidebarTab = null }) {
   const doc = root.ownerDocument;
   const state = {
-    sessionId: initialSessionId || "",
+    sessionId: initialParams?.roomId || initialSessionId || "",
     locale: detectLocale(doc),
     colorScheme: detectColorScheme(doc),
     data: null,
-    searchQuery: "",
+    searchQuery: initialParams?.query ? String(initialParams.query) : "",
     searchHits: null,
     searchMemoryHits: [],
+    searchTaskHits: [],
+    searchStagingHits: [],
     quickOpen: false,
     quickPrefillTitle: "",
     quickPrefillProblems: "",
@@ -121,6 +124,46 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     }, 2200);
   }
 
+  async function runQuickSearch(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    state.searchQuery = q;
+    if (!q) {
+      state.searchHits = null;
+      state.searchMemoryHits = [];
+      state.searchTaskHits = [];
+      state.searchStagingHits = [];
+      render();
+      return;
+    }
+    try {
+      const roomId = state.data?.roomId || "";
+      const tbAvailable = Boolean(state.data?.taskBoard?.available);
+      const res = await invoke("search.hitTest", {
+        query: q,
+        roomId: roomId || undefined,
+        topK: 5,
+        recordGaps: true,
+        includeGroupMemory: true,
+        includeTaskBoard: tbAvailable,
+        includeStaging: tbAvailable,
+      });
+      if (disposed) return;
+      state.error = "";
+      state.searchHits = res.hits || [];
+      state.searchMemoryHits = res.memoryHits || [];
+      state.searchTaskHits = res.taskHits || [];
+      state.searchStagingHits = res.stagingHits || [];
+      if (res.gapRecorded) {
+        await refresh();
+      } else {
+        render();
+      }
+    } catch (err) {
+      state.error = err instanceof Error ? err.message : String(err);
+      render();
+    }
+  }
+
   async function refresh() {
     try {
       const res = await invoke("room.resolve", { sessionId: state.sessionId });
@@ -141,6 +184,10 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     const allKbs = d?.allKbs || [];
     const mountedIds = new Set(d?.mountedKbIds || []);
     const openGaps = (d?.openGaps || []).slice(0, 3);
+    const tb = d?.taskBoard || { available: false, pendingDeliverables: [], stagingItems: [] };
+    const pendingDeliverables = tb.available ? (tb.pendingDeliverables || []).slice(0, 3) : [];
+    const stagingItems = tb.available ? (tb.stagingItems || []).slice(0, 4) : [];
+    const canOpenTaskBoardTab = typeof openRightSidebarTab === "function";
     const port = d?.mcp?.port || d?.settings?.mcpPort || 39745;
     const roomUrl = roomId
       ? `http://127.0.0.1:${port}/mcp/room/${encodeURIComponent(roomId)}`
@@ -151,6 +198,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
       hasToken: d?.settings?.hasToken,
       roomId,
       roomTitle: d?.room?.title || "",
+      taskBoardAvailable: Boolean(tb.available),
     });
 
     root.innerHTML = `
@@ -219,6 +267,50 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
               : ""
           }
           ${
+            state.searchTaskHits?.length > 0
+              ? `
+            <div class="ekb-side-task-alert" data-side-task-alert>
+              <strong>📋 同群任务看板关联 (${state.searchTaskHits.length})</strong>
+              ${state.searchTaskHits
+                .slice(0, 2)
+                .map(
+                  (tk) => `
+                <div class="ekb-side-row" style="justify-content:space-between;flex-wrap:nowrap">
+                  <span class="ekb-side-gap-text" title="${escapeHtml(tk.title)}">#${tk.shortId} [${escapeHtml(tk.status)}] ${escapeHtml(tk.title)}</span>
+                  ${
+                    canOpenTaskBoardTab && roomId
+                      ? `<button type="button" class="ekb-side-btn" style="padding:1px 6px;font-size:10.5px" data-side-open-task="${escapeHtml(tk.id)}">看任务</button>`
+                      : ""
+                  }
+                </div>
+              `,
+                )
+                .join("")}
+            </div>
+          `
+              : ""
+          }
+          ${
+            state.searchStagingHits?.length > 0
+              ? `
+            <div class="ekb-side-staging-alert" data-side-staging-alert>
+              <strong>🧪 临时协作暂存稿 (${state.searchStagingHits.length} · WIP)</strong>
+              ${state.searchStagingHits
+                .slice(0, 2)
+                .map(
+                  (sh) => `
+                <div class="ekb-side-row" style="justify-content:space-between;flex-wrap:nowrap">
+                  <span class="ekb-side-gap-text" title="${escapeHtml(sh.filePath || sh.title)}">${sh.taskShortId > 0 ? `[#${sh.taskShortId}] ` : "[共享] "}${escapeHtml(sh.title)}</span>
+                  <span class="ekb-side-muted" style="flex-shrink:0">${(sh.score * 100).toFixed(0)}%</span>
+                </div>
+              `,
+                )
+                .join("")}
+            </div>
+          `
+              : ""
+          }
+          ${
             state.searchHits
               ? state.searchHits.length === 0
                 ? `<div class="ekb-side-muted">${escapeHtml(t("sidebar.noHits"))}</div>`
@@ -238,6 +330,69 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
         </div>
 
         ${
+          pendingDeliverables.length > 0
+            ? `
+          <div class="ekb-side-section" data-side-taskboard-deliverables>
+            <div class="ekb-side-sec-head">
+              <span>📋 待沉淀任务交付</span>
+              <span class="ekb-side-badge">${tb.pendingDeliverableCount}</span>
+            </div>
+            ${pendingDeliverables
+              .map(
+                (item, idx) => `
+              <div class="ekb-side-tb-card">
+                <div class="ekb-side-row" style="justify-content:space-between;flex-wrap:nowrap">
+                  ${
+                    canOpenTaskBoardTab && roomId
+                      ? `<button type="button" class="ekb-side-link-btn" data-side-open-task="${escapeHtml(item.id)}" title="跳转到任务看板查看详情">#${item.shortId} ${escapeHtml(item.title)}</button>`
+                      : `<span class="ekb-side-gap-text" title="${escapeHtml(item.title)}">#${item.shortId} ${escapeHtml(item.title)}</span>`
+                  }
+                  <button type="button" class="ekb-side-btn ekb-side-btn-primary" style="padding:2px 7px;font-size:10.5px;flex-shrink:0" data-side-promote-task="${idx}">沉淀</button>
+                </div>
+                <div class="ekb-side-muted">
+                  ${item.artifacts?.length ? `📎 ${item.artifacts.length} 份产物` : "📝 任务总结"}${item.assignee ? ` · ${escapeHtml(item.assignee)}` : ""}
+                </div>
+              </div>
+            `,
+              )
+              .join("")}
+          </div>
+        `
+            : ""
+        }
+
+        ${
+          tb.available && (stagingItems.length > 0 || tb.stagingFileCount > 0)
+            ? `
+          <div class="ekb-side-section" data-side-task-staging>
+            <div class="ekb-side-sec-head">
+              <span>🧪 临时协作暂存稿</span>
+              <span class="ekb-side-badge ekb-side-badge-amber">${tb.stagingFileCount || stagingItems.length}</span>
+            </div>
+            ${stagingItems
+              .map(
+                (st) => `
+              <div class="ekb-side-staging-card" data-side-staging-item="${escapeHtml(st.docId)}">
+                <div class="ekb-side-row" style="justify-content:space-between;flex-wrap:nowrap">
+                  <span class="ekb-side-gap-text" title="${escapeHtml(st.filePath || st.title)}">${st.taskShortId > 0 ? `[#${st.taskShortId}] ` : "[共享] "}${escapeHtml(st.title)}</span>
+                  <span class="ekb-side-row" style="flex-wrap:nowrap;gap:4px;flex-shrink:0">
+                    <button type="button" class="ekb-side-btn ekb-side-btn-primary" style="padding:2px 6px;font-size:10.5px" data-side-promote-staging="${escapeHtml(st.docId)}">转正</button>
+                    <button type="button" class="ekb-side-btn" style="padding:2px 6px;font-size:10.5px" data-side-cleanup-staging="${escapeHtml(st.docId)}">清理</button>
+                  </span>
+                </div>
+                <div class="ekb-side-muted">
+                  ${escapeHtml(st.fileName)} · ${escapeHtml(formatBytes(st.fileSize || 0))}${st.alreadyPromoted ? " · ✓已转正" : ""}
+                </div>
+              </div>
+            `,
+              )
+              .join("")}
+          </div>
+        `
+            : ""
+        }
+
+        ${
           openGaps.length > 0
             ? `
           <div class="ekb-side-section">
@@ -251,7 +406,14 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
               <div class="ekb-side-gap-wrap">
                 <div class="ekb-side-row" style="justify-content:space-between;flex-wrap:nowrap">
                   <span class="ekb-side-gap-text" title="${escapeHtml(gap.query)}">${escapeHtml(gap.query)} <span class="ekb-side-muted">×${gap.missCount}</span></span>
-                  <button type="button" class="ekb-side-btn" data-side-fill-gap="${escapeHtml(gap.id)}" data-side-gap-query="${escapeHtml(gap.query)}">${escapeHtml(t("sidebar.gapFill"))}</button>
+                  <span class="ekb-side-row" style="flex-wrap:nowrap;gap:4px">
+                    ${
+                      tb.available
+                        ? `<button type="button" class="ekb-side-btn" style="padding:2px 6px;font-size:10.5px" data-side-dispatch-gap="${escapeHtml(gap.id)}" title="派发到本群任务看板">派任务</button>`
+                        : ""
+                    }
+                    <button type="button" class="ekb-side-btn" data-side-fill-gap="${escapeHtml(gap.id)}" data-side-gap-query="${escapeHtml(gap.query)}">${escapeHtml(t("sidebar.gapFill"))}</button>
+                  </span>
                 </div>
                 ${
                   gap.memoryClues?.length
@@ -346,15 +508,113 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
           content: preview.next,
           expectedVersion: mem.version,
         });
+        const preserved = [
+          preview.hasGroupMemorySection ? "group-memory" : "",
+          preview.hasTaskBoardSection ? "group-task-board" : "",
+        ].filter(Boolean);
         showToast(
-          preview.hasGroupMemorySection
-            ? "已同步外脑导航卡（完整保留 group-memory）"
+          preserved.length > 0
+            ? `已同步外脑导航卡（完整保留 ${preserved.join(" / ")}）`
             : "已同步外脑导航卡到群共享记忆",
         );
       } catch (err) {
         state.error = err instanceof Error ? err.message : String(err);
         render();
       }
+    });
+    root.querySelectorAll("[data-side-promote-task]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.getAttribute("data-side-promote-task"));
+        const item = pendingDeliverables[idx];
+        if (!item) return;
+        btn.disabled = true;
+        try {
+          const targetKbId = d?.mountedKbs?.[0]?.id || allKbs[0]?.id;
+          const res = await invoke("taskBoard.promoteDeliverables", {
+            kbId: targetKbId,
+            items: [item],
+            includeTaskSummary: true,
+          });
+          await refresh();
+          showToast(`已沉淀 #${item.shortId}（+${res.createdCount} 张外脑卡）`);
+        } catch (err) {
+          state.error = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      });
+    });
+    root.querySelectorAll("[data-side-promote-staging]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const docId = btn.getAttribute("data-side-promote-staging");
+        if (!docId) return;
+        btn.disabled = true;
+        try {
+          const targetKbId = d?.mountedKbs?.[0]?.id || allKbs[0]?.id;
+          const res = await invoke("taskBoard.stagingPromote", {
+            docIds: [docId],
+            kbId: targetKbId,
+            roomId: roomId || "",
+          });
+          await refresh();
+          showToast(`已转正暂存稿至正式外脑 (+${res.promotedCount})`);
+        } catch (err) {
+          state.error = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      });
+    });
+    root.querySelectorAll("[data-side-cleanup-staging]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const docId = btn.getAttribute("data-side-cleanup-staging");
+        if (!docId) return;
+        btn.disabled = true;
+        try {
+          await invoke("taskBoard.stagingCleanup", {
+            docIds: [docId],
+            roomId: roomId || "",
+          });
+          await refresh();
+          showToast("已清理该临时暂存稿");
+        } catch (err) {
+          state.error = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      });
+    });
+    root.querySelectorAll("[data-side-open-task]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const taskId = btn.getAttribute("data-side-open-task") || "";
+        if (!taskId || !roomId || typeof openRightSidebarTab !== "function") return;
+        try {
+          openRightSidebarTab("task-board", { params: { roomId, taskId } });
+        } catch {
+          showToast("当前宿主暂不支持直接跳转任务看板标签");
+        }
+      });
+    });
+    root.querySelectorAll("[data-side-dispatch-gap]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const gapId = btn.getAttribute("data-side-dispatch-gap");
+        if (!gapId) return;
+        btn.disabled = true;
+        try {
+          const res = await invoke("taskBoard.dispatchGap", {
+            gapId,
+            roomId: roomId || "",
+            kbId: d?.mountedKbs?.[0]?.id || allKbs[0]?.id || "",
+          });
+          if (res.ok) {
+            await refresh();
+            showToast(`已派发到任务看板 #${res.shortId || ""}`);
+          } else {
+            if (res.fallbackPrompt) await copyToClipboard(res.fallbackPrompt);
+            showToast(res.message || "已复制任务看板建单文案");
+          }
+        } catch (err) {
+          state.error = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      });
     });
     root.querySelectorAll("[data-side-promote-gap]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -418,36 +678,16 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
       });
     });
 
+    const sideSearchInput = root.querySelector('[data-side-search-form] input[name="q"]');
+    if (sideSearchInput) {
+      sideSearchInput.addEventListener("input", () => {
+        state.searchQuery = sideSearchInput.value;
+      });
+    }
     root.querySelector("[data-side-search-form]")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const q = String(new FormData(e.currentTarget).get("q") || "").trim();
-      state.searchQuery = q;
-      if (!q) {
-        state.searchHits = null;
-        state.searchMemoryHits = [];
-        render();
-        return;
-      }
-      try {
-        const res = await invoke("search.hitTest", {
-          query: q,
-          roomId: roomId || undefined,
-          topK: 5,
-          recordGaps: true,
-          includeGroupMemory: true,
-        });
-        state.error = "";
-        state.searchHits = res.hits || [];
-        state.searchMemoryHits = res.memoryHits || [];
-        if (res.gapRecorded) {
-          await refresh();
-        } else {
-          render();
-        }
-      } catch (err) {
-        state.error = err instanceof Error ? err.message : String(err);
-        render();
-      }
+      await runQuickSearch(q);
     });
 
     root.querySelector("[data-side-quick-form]")?.addEventListener("submit", async (e) => {
@@ -481,13 +721,34 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     });
   }
 
-  void refresh();
+  void refresh().then(() => {
+    if (!disposed && state.searchQuery) {
+      void runQuickSearch(state.searchQuery);
+    }
+  });
 
   return {
     setSession(nextId) {
       if (nextId && nextId !== state.sessionId) {
         state.sessionId = nextId;
+        state.searchHits = null;
+        state.searchMemoryHits = [];
+        state.searchTaskHits = [];
+        state.searchStagingHits = [];
         void refresh();
+      }
+    },
+    applyParams(params) {
+      if (!params || typeof params !== "object") return;
+      const nextRoom = typeof params.roomId === "string" && params.roomId.trim() ? params.roomId.trim() : "";
+      const nextQuery = typeof params.query === "string" && params.query.trim() ? params.query.trim() : "";
+      if (nextRoom && nextRoom !== state.sessionId) {
+        state.sessionId = nextRoom;
+        void refresh().then(() => {
+          if (!disposed && nextQuery) void runQuickSearch(nextQuery);
+        });
+      } else if (nextQuery) {
+        void runQuickSearch(nextQuery);
       }
     },
     refresh,
@@ -529,12 +790,21 @@ export function activate(api) {
           root: host,
           invoke,
           initialSessionId: context.sessionId,
+          initialParams: context.params || null,
+          openRightSidebarTab:
+            typeof api.rightSidebar.openTab === "function"
+              ? (tabId, opts) => api.rightSidebar.openTab(tabId, opts)
+              : null,
         });
         const stopSession = context.onSessionChange?.((next) => {
           if (next?.id) view.setSession(next.id);
         });
+        const stopParams = context.onParamsChange?.((nextParams) => {
+          view.applyParams(nextParams);
+        });
         return () => {
           stopSession?.();
+          stopParams?.();
           view.dispose();
         };
       },

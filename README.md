@@ -9,7 +9,17 @@
 - 借鉴 [OpenViking](https://github.com/volcengine/OpenViking) 与 [Basic Memory](https://github.com/basicmachines-co/basic-memory)：分层外脑按需展开（L0 摘要 → L1 大纲目录 → L2 原文行段）、**`[[wikilinks]]` 双向知识图谱**（正向引用 / 反向链接 / 相关文档）与**修订历史无损回滚**；
 - 借鉴 [mcp-memory-service](https://github.com/doobidoo/mcp-memory-service)：**知识缺口雷达（Search Gaps）自动闭环**、写入防重保护与无密钥便携 JSON 备份。
 
-## 核心特性（v1.2.1）
+## 核心特性（v1.3.0）
+
+> **v1.3.0 与群聊任务看板（[`codexhost-group-task-board`](https://github.com/lonehsigle/codexhost-group-task-board)）友好协同、按群临时协作暂存区与单装无损降级**：同时安装本插件与任务看板时自动打通「任务执行 WIP 暂存 → 独立拷贝转正/交付沉淀入外脑 → 群聊上下文分层联查 → 知识缺口一键派单」完整闭环，并与 `group-memory` / `group-task-board` 三方群共享记忆逐字节零冲突共存；**仅安装本插件时自动无损降级**，零创建暂存目录、隐藏所有联动入口，检索、MCP 与协议保持纯净零额外开销。
+
+- **与群聊任务看板（`group-task-board`）协同提效 & 单装无损降级（新增）**
+  - **群任务临时协作暂存区（按群懒创建隔离目录 & `kb_task_staging`）**：在扩展数据目录下为任务协作预备物理与逻辑双隔离的临时目录 `staging/task-board/<roomId>/`（`0o700`/`0o600` 权限、单文件 2 MiB / 单群 50 MiB 配额、严格防路径穿越）及 `is_staging = 1` 独立暂存库——**仅在双装且首次写入草稿时按群懒创建**，日常零污染正式 `vault/` 与知识缺口统计；支持覆写/追加写入、全文自动分块供同群 `kb_search` 以独立 `stagingHits` 分层召回（不挤占正式 Top-K、不抑制缺口雷达）、一键**独立拷贝转正**至正式外脑库（保留 `staging-origin:` 溯源，清理暂存不影响正式资产），以及按已完成任务一键安全清理并自动回收空目录；
+  - **任务交付产物一键沉淀（严格只读，绝不改动看板文件）**：自动探测同机 `<CODEXHOST_DATA_DIR>/host-extension-data/group-task-board/boards/*.json`，在管理台顶栏（`📋 从任务看板沉淀` 抽屉双子标签「已完成交付沉淀 / 临时协作暂存区」）与 CH Web 群聊右侧栏展示待沉淀任务与暂存草稿；一键将已完成/含产物任务的交付文件按 `file_ref`/`url` 零复制建卡（Markdown 自动提取大纲、PDF 零解析直挂、相对路径原样保留），同时生成自动 `[[doc-xxxxxx]]` 双向互链的任务总结卡，并自动标记/去重已入库项；
+  - **群聊检索只读联查同群任务（严格按群隔离、无 `@` 误唤醒）**：`kb_search`、`POST /query`、命中测试与群聊右侧栏在同群上下文中自动附带相关进行中/已完成任务及产物路径，自动剥离负责人和文本中的前导 `@` 避免误唤醒群成员；支持传 `includeTaskBoard: false` / `includeStaging: false` 显式关闭，且不传 `roomId` 或跨群时绝不泄露其他群任务与暂存稿；
+  - **知识缺口一键派发看板任务（MCP 直建 + 优雅降级）**：在管理台「知识缺口雷达」与右侧栏缺口列表中，一键通过 `group-task-board` 官方本地 MCP（`group_task_create`）将高频未命中缺口派发为本群待办任务（自动附带 `gapId` 与群记忆线索）；当任务看板 MCP 离线或开启 Bearer Token 保护时，自动优雅降级为复制无 `@` 的委派建单文案；
+  - **三方群共享记忆零冲突共存 & 右侧栏深链跳转**：外脑导航卡（`<!-- group-kb:... -->`）自动识别并逐字节保留人工笔记、`<!-- group-memory:... -->` 与 `<!-- group-task-board:start -->` 协议段，按 4 KiB 剩余预算自适应压缩；群聊右侧栏支持点击任务直达 `task-board` 标签（`rightSidebar.openTab("task-board", { params: { roomId, taskId } })`）并响应 `context.params` / `onParamsChange` 跨插件深链检索；
+  - **单装 100% 无损降级**：未安装 `group-task-board` 时，不创建任何 `staging/` 目录或暂存库、MCP `tools/list` 仅暴露原 9 工具（不注册 `kb_task_staging`）、所有任务看板与暂存区 UI 完全不渲染，群协议、MCP `instructions` 与检索输出保持原样、零额外 IO 开销。
 
 > **v1.2.1 稳定性、安全加固与体验打磨**：修复中文长路径 POSIX PAX `x`/`g` `.tar.gz` 字节偏移截断与伪造 `uncompSize` Zip Bomb 防护；消除批量导入 `O(N²)` 索引镜像重写与列表查询 N+1；补全 18 种代码后缀全文直读与分段对齐；强化 MCP Scoped 端点（`kb_feedback` / `resources/read`）硬隔离、畸形 URI `400` 容错、`/query/kb/<slug>` 与 SSE 优雅关停；群记忆联查按项目路径精准隔离、导航卡自动清洗标记并按 4 KiB 剩余预算自适应压缩；修复 Rerank 原始 logit 归一化、缺失文件检索降权，以及前端草稿防丢、手动 Room ID 勾选保活、暗黑模式对比度与移动端布局适配。
 
@@ -50,12 +60,12 @@
   - 支持总入口 `/mcp`（传 `roomId` 或 `threadId` 自动反查当前群挂载的知识库）、单群硬隔离端点 `/mcp/room/<roomId>` 与单库直连端点 `/mcp/kb/<slug>`；
   - 同时提供 **CH Web 群聊右侧栏常驻 Tab**（自动同步宿主深色主题与中英文，支持原地挂载、快速查外脑、缺口补建与快捷建卡）与 **Desktop & Web 通用完整管理台**（支持 `/` 快捷聚焦搜索、`Esc` 关闭抽屉）。
 
-## MCP 工具清单（9 个，含标准 Annotations）
+## MCP 工具清单（单装 9 个，协同任务看板时动态扩展为 10 个，含标准 Annotations）
 
 | 工具名 | 权限标注 | 说明 |
 | --- | --- | --- |
 | `kb_list` | `Read-Only` | 列出当前群聊或全局可用知识库、索引模式、文档数及 `agentContext` 指南 |
-| `kb_search` | `Read-Only` | 外脑混合检索（BM25 / 向量 RRF / 可选 Rerank），支持 `intent`、`tags`、`ext`、`minScore` 过滤，并自动只读联查群记忆返回纠错覆盖预警 |
+| `kb_search` | `Read-Only` | 外脑混合检索（BM25 / 向量 RRF / 可选 Rerank），支持 `intent`、`tags`、`ext`、`minScore`、`includeTaskBoard`、`includeStaging` 过滤，自动只读联查群记忆返回纠错覆盖预警，双装任务看板时同步附带同群相关任务与独立分层 WIP 暂存稿（`stagingHits`，无 `@`） |
 | `kb_list_docs` | `Read-Only` | 浏览知识库中的外脑索引卡目录、版本、命中数与源文件健康状态 |
 | `kb_get_doc_index` | `Read-Only` | 读取单篇完整索引卡（摘要、大纲、关联问题、双向 `[[wikilinks]]` 图谱、路径指针；Folder MOC 卡同时返回 `folderChildren`） |
 | `kb_batch_get` | `Read-Only` | 单次批量读取多篇索引卡（最多 20 篇），显著降低群聊 Agent 往返轮次 |
@@ -63,6 +73,7 @@
 | `kb_get_gaps` | `Read-Only` | 拉取当前知识库高频未命中/低分知识缺口列表（自动附带 `group-memory` 关联线索 `memoryClues`），便于一键补齐 |
 | `kb_upsert_index` | `Write` | 沉淀群聊结论或新建/更新索引卡；内置防重保护（`force: true` 跳过），支持 `resolveGapId` 自动闭环知识缺口 |
 | `kb_feedback` | `Write` | 标记检索结果 `helpful` / `stale` 并可附加改进 `comment`，沉淀人工或 Agent 校准线索 |
+| `kb_task_staging` | `Write`（双装按需启用） | 群任务临时协作暂存区专用工具（仅检测到 `group-task-board` 且非单库端点时注册）：支持 `info`、`write`（覆写/追加并自动建全文索引）、`list`、`promote`（独立拷贝转正进正式外脑库并支持 `resolveGapId`）与 `cleanup`（按任务/已完成状态安全清理） |
 
 ## MCP 与轻量 HTTP 直调示例
 
@@ -93,9 +104,9 @@
 需要 Node.js 22.5+（内置 `node:sqlite`），无第三方依赖：
 
 ```bash
-npm test        # 运行零配置索引、文件夹/压缩包、群记忆三层脑联动、BM25+向量/重排、MCP 隔离与回归全套 17 项测试
-npm run pack    # 校验版本、市场体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.2.1.zip
-npm run preview # 启动本地交互预览（内置模拟 group-memory 数据库、示例文件夹与群共享记忆接口）
+npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、BM25+向量/重排与 MCP 隔离全套 24 项测试
+npm run pack    # 校验版本、市场体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.3.0.zip
+npm run preview # 启动本地交互预览（内置模拟 group-memory、group-task-board 看板与本地 mock MCP、示例文件夹与三方群共享记忆）
 ```
 
 ## 界面预览
