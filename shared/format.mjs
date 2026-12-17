@@ -172,6 +172,10 @@ export function buildMcpSnippets({
 
 export async function callCodexHostGroupRpc(method, args = {}) {
   const rpcId = `ekb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const signal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(15_000)
+      : undefined;
   const res = await fetch(`api/codexhost/${method}`, {
     method: "POST",
     credentials: "same-origin",
@@ -182,6 +186,7 @@ export async function callCodexHostGroupRpc(method, args = {}) {
       method,
       payload: { args },
     }),
+    ...(signal ? { signal } : {}),
   });
   const text = await res.text();
   let data = null;

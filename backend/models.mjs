@@ -7,6 +7,8 @@
 
 const HTTP_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const RETRIABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+const MAX_RETRIES = 2;
 
 export const MODEL_PROVIDER_PRESETS = [
   {
@@ -81,7 +83,57 @@ function resolveEndpointUrl(baseUrl, defaultSuffix) {
   return `${clean}${defaultSuffix}`;
 }
 
-async function postJson(url, body, { apiKey = "", timeoutMs = HTTP_TIMEOUT_MS, fetchImpl = fetch } = {}) {
+async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
+  const contentLen = Number(res.headers?.get?.("content-length") || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error("Model endpoint response exceeded safety limit");
+  }
+  if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of res.body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        await res.body.cancel?.().catch(() => {});
+        throw new Error("Model endpoint response exceeded safety limit");
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error("Model endpoint response exceeded safety limit");
+  }
+  return text;
+}
+
+function toValidatedFloat32Vector(rawVec, label = "Embedding") {
+  if (!Array.isArray(rawVec) || rawVec.length === 0) {
+    throw new Error(`${label} response missing numeric vector`);
+  }
+  const out = new Float32Array(rawVec.length);
+  for (let i = 0; i < rawVec.length; i += 1) {
+    const v = Number(rawVec[i]);
+    if (!Number.isFinite(v)) {
+      throw new Error(`${label} vector contains non-finite value at dimension ${i}`);
+    }
+    out[i] = v;
+  }
+  return out;
+}
+
+async function sleepMs(ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function postJson(
+  url,
+  body,
+  { apiKey = "", timeoutMs = HTTP_TIMEOUT_MS, fetchImpl = fetch, maxRetries = MAX_RETRIES } = {},
+) {
   const headers = {
     "content-type": "application/json",
     accept: "application/json",
@@ -89,35 +141,47 @@ async function postJson(url, body, { apiKey = "", timeoutMs = HTTP_TIMEOUT_MS, f
   if (apiKey) {
     headers.authorization = `Bearer ${apiKey}`;
   }
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await res.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
-    throw new Error("Model endpoint response exceeded safety limit");
+  const serialized = JSON.stringify(body);
+  let attempt = 0;
+  while (true) {
+    const res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: serialized,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (RETRIABLE_HTTP_STATUS.has(res.status) && attempt < maxRetries) {
+      await res.body?.cancel?.().catch(() => {});
+      const retryAfterSec = Number(res.headers?.get?.("retry-after") || 0);
+      const backoffMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(2000, Math.round(retryAfterSec * 1000))
+          : Math.min(2000, 350 * (attempt + 1));
+      attempt += 1;
+      await sleepMs(backoffMs);
+      continue;
+    }
+    const text = await readBoundedResponseText(res, MAX_RESPONSE_BYTES);
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok) {
+      const detail =
+        json?.error?.message ||
+        json?.message ||
+        json?.detail ||
+        text.slice(0, 260) ||
+        `HTTP ${res.status}`;
+      throw new Error(`Model API error (${res.status}): ${detail}`);
+    }
+    if (!json || typeof json !== "object") {
+      throw new Error("Model endpoint returned non-JSON payload");
+    }
+    return json;
   }
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = null;
-  }
-  if (!res.ok) {
-    const detail =
-      json?.error?.message ||
-      json?.message ||
-      json?.detail ||
-      text.slice(0, 260) ||
-      `HTTP ${res.status}`;
-    throw new Error(`Model API error (${res.status}): ${detail}`);
-  }
-  if (!json || typeof json !== "object") {
-    throw new Error("Model endpoint returned non-JSON payload");
-  }
-  return json;
 }
 
 /**
@@ -154,17 +218,11 @@ export async function embedTexts(profile, texts, { fetchImpl = fetch, batchSize 
     if (Array.isArray(json.data)) {
       const sorted = [...json.data].sort((a, b) => Number(a.index || 0) - Number(b.index || 0));
       for (const item of sorted) {
-        if (!Array.isArray(item?.embedding) || item.embedding.length === 0) {
-          throw new Error("Embedding response missing numeric vector");
-        }
-        results.push(Float32Array.from(item.embedding));
+        results.push(toValidatedFloat32Vector(item?.embedding, "Embedding"));
       }
     } else if (Array.isArray(json.embeddings)) {
       for (const vec of json.embeddings) {
-        if (!Array.isArray(vec) || vec.length === 0) {
-          throw new Error("Ollama embedding response missing numeric vector");
-        }
-        results.push(Float32Array.from(vec));
+        results.push(toValidatedFloat32Vector(vec, "Ollama embedding"));
       }
     } else {
       throw new Error("Unrecognized embedding response format (expected data[].embedding or embeddings[])");

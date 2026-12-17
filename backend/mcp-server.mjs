@@ -337,24 +337,44 @@ function isAllowedOriginHeader(originHeader) {
   }
 }
 
+function safeDecodeUriSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function parseScopedRoute(pathname) {
   if (pathname === "/mcp" || pathname === "/mcp/") {
     return { kind: "mcp", scopeType: "all", scopeId: null };
   }
   const roomMatch = /^\/mcp\/room\/([^/]+)\/?$/u.exec(pathname);
   if (roomMatch) {
-    return { kind: "mcp", scopeType: "room", scopeId: decodeURIComponent(roomMatch[1]).toLowerCase() };
+    const decoded = safeDecodeUriSegment(roomMatch[1]);
+    if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
+    return { kind: "mcp", scopeType: "room", scopeId: decoded.toLowerCase() };
   }
   const kbMatch = /^\/mcp\/kb\/([^/]+)\/?$/u.exec(pathname);
   if (kbMatch) {
-    return { kind: "mcp", scopeType: "kb", scopeId: decodeURIComponent(kbMatch[1]) };
+    const decoded = safeDecodeUriSegment(kbMatch[1]);
+    if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
+    return { kind: "mcp", scopeType: "kb", scopeId: decoded };
   }
   if (pathname === "/sse" || pathname === "/sse/") {
     return { kind: "sse", scopeType: "all", scopeId: null };
   }
   const sseRoomMatch = /^\/sse\/room\/([^/]+)\/?$/u.exec(pathname);
   if (sseRoomMatch) {
-    return { kind: "sse", scopeType: "room", scopeId: decodeURIComponent(sseRoomMatch[1]).toLowerCase() };
+    const decoded = safeDecodeUriSegment(sseRoomMatch[1]);
+    if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
+    return { kind: "sse", scopeType: "room", scopeId: decoded.toLowerCase() };
+  }
+  const sseKbMatch = /^\/sse\/kb\/([^/]+)\/?$/u.exec(pathname);
+  if (sseKbMatch) {
+    const decoded = safeDecodeUriSegment(sseKbMatch[1]);
+    if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
+    return { kind: "sse", scopeType: "kb", scopeId: decoded };
   }
   if (pathname === "/messages" || pathname === "/messages/") {
     return { kind: "messages", scopeType: "all", scopeId: null };
@@ -367,7 +387,15 @@ function parseScopedRoute(pathname) {
   }
   const queryRoomMatch = /^\/query\/room\/([^/]+)\/?$/u.exec(pathname);
   if (queryRoomMatch) {
-    return { kind: "query", scopeType: "room", scopeId: decodeURIComponent(queryRoomMatch[1]).toLowerCase() };
+    const decoded = safeDecodeUriSegment(queryRoomMatch[1]);
+    if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
+    return { kind: "query", scopeType: "room", scopeId: decoded.toLowerCase() };
+  }
+  const queryKbMatch = /^\/query\/kb\/([^/]+)\/?$/u.exec(pathname);
+  if (queryKbMatch) {
+    const decoded = safeDecodeUriSegment(queryKbMatch[1]);
+    if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
+    return { kind: "query", scopeType: "kb", scopeId: decoded };
   }
   return { kind: "not_found", scopeType: "all", scopeId: null };
 }
@@ -506,6 +534,7 @@ export class McpKnowledgeServer {
 
   async stop() {
     for (const client of this.sseClients.values()) {
+      if (client.hb) clearInterval(client.hb);
       try {
         client.res.end();
       } catch {
@@ -517,7 +546,12 @@ export class McpKnowledgeServer {
     if (this.server) {
       const srv = this.server;
       this.server = null;
-      await new Promise((resolve) => srv.close(() => resolve()));
+      await new Promise((resolve) => {
+        srv.close(() => resolve());
+        if (typeof srv.closeAllConnections === "function") {
+          srv.closeAllConnections();
+        }
+      });
     }
     this.running = false;
     this.port = null;
@@ -571,6 +605,12 @@ export class McpKnowledgeServer {
 
     if (!this.#checkAuthAndSecurity(req, res)) return;
 
+    if (route.kind === "bad_request") {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Malformed URL encoding in route path" }));
+      return;
+    }
+
     if (route.kind === "not_found") {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "Not found" }));
@@ -599,7 +639,7 @@ export class McpKnowledgeServer {
         return;
       }
       try {
-        const { roomId, kbs } = await this.#resolveVisibleScope(body, {
+        const { roomId, room, kbs } = await this.#resolveVisibleScope(body, {
           scopeType: route.scopeType,
           scopeId: route.scopeId,
         });
@@ -607,6 +647,7 @@ export class McpKnowledgeServer {
           query,
           kbIds: kbs.map((k) => k.id),
           roomId: roomId || "",
+          roomProjectPath: room?.defaultCwd || "",
           mode: body.mode || "auto",
           topK: body.topK || body.limit || 6,
           minScore: body.minScore,
@@ -642,15 +683,17 @@ export class McpKnowledgeServer {
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
       });
-      this.sseClients.set(clientId, { res, scope: { scopeType: route.scopeType, scopeId: route.scopeId } });
       res.write(`event: endpoint\ndata: /messages?sessionId=${encodeURIComponent(clientId)}\n\n`);
       const hb = setInterval(() => {
         try {
           res.write(": ping\n\n");
         } catch {
           clearInterval(hb);
+          this.sseClients.delete(clientId);
         }
       }, 25_000);
+      hb.unref?.();
+      this.sseClients.set(clientId, { res, hb, scope: { scopeType: route.scopeType, scopeId: route.scopeId } });
       req.on("close", () => {
         clearInterval(hb);
         this.sseClients.delete(clientId);
@@ -951,11 +994,12 @@ export class McpKnowledgeServer {
       if (name === "kb_search") {
         const query = String(args.query ?? "").trim();
         if (!query) return fail("query is required");
-        const { roomId, kbs } = await this.#resolveVisibleScope(args, routeScope);
+        const { roomId, room, kbs } = await this.#resolveVisibleScope(args, routeScope);
         const result = await searchKnowledgeBases(this.store, {
           query,
           kbIds: kbs.map((k) => k.id),
           roomId: roomId || "",
+          roomProjectPath: room?.defaultCwd || "",
           mode: args.mode || "auto",
           topK: args.topK || 6,
           minScore: args.minScore,
@@ -1268,7 +1312,13 @@ export class McpKnowledgeServer {
       }
 
       if (name === "kb_feedback") {
-        const updated = this.store.recordDocumentFeedback(args.doc, args.kind, args.comment || "");
+        const target = this.store.getDocument(args.doc);
+        if (!target) return fail(`Document '${args.doc}' not found`);
+        const { kbs, hardScoped } = await this.#resolveVisibleScope(args, routeScope);
+        if (hardScoped && !kbs.some((k) => k.id === target.kbId)) {
+          return fail(`Document '${target.shortId}' is outside this MCP endpoint's mounted scope`);
+        }
+        const updated = this.store.recordDocumentFeedback(target.id, args.kind, args.comment || "");
         return {
           content: [
             {
@@ -1379,9 +1429,14 @@ export class McpKnowledgeServer {
     }
     const kbMatch = /^external-brain:\/\/kb\/([^/]+)\/index$/u.exec(raw);
     if (kbMatch) {
-      const slug = decodeURIComponent(kbMatch[1]);
+      const slug = safeDecodeUriSegment(kbMatch[1]);
+      if (slug === null) throw new Error("Malformed KB slug in resource URI");
       const kb = this.store.getKnowledgeBase(slug);
       if (!kb) throw new Error(`Knowledge base '${slug}' not found`);
+      const { kbs, hardScoped } = await this.#resolveVisibleScope({}, routeScope);
+      if (hardScoped && !kbs.some((k) => k.id === kb.id)) {
+        throw new Error(`Access denied: knowledge base '${kb.slug}' is outside this endpoint scope`);
+      }
       const docs = this.store.listDocuments(kb.id, { includeDisabled: false });
       return {
         contents: [{ uri: raw, mimeType: "text/markdown", text: renderKbCatalogMarkdown(kb, docs) }],
@@ -1389,7 +1444,15 @@ export class McpKnowledgeServer {
     }
     const roomMatch = /^external-brain:\/\/room\/([^/]+)\/catalog$/u.exec(raw);
     if (roomMatch) {
-      const roomId = decodeURIComponent(roomMatch[1]).toLowerCase();
+      const decodedRoom = safeDecodeUriSegment(roomMatch[1]);
+      if (decodedRoom === null) throw new Error("Malformed roomId in resource URI");
+      const roomId = decodedRoom.toLowerCase();
+      if (routeScope.scopeType === "kb") {
+        throw new Error("Access denied: room catalog cannot be read from a single-KB scoped endpoint");
+      }
+      if (routeScope.scopeType === "room" && routeScope.scopeId !== roomId) {
+        throw new Error(`Access denied: room '${roomId}' is outside this endpoint scope`);
+      }
       const kbs = this.store.getEffectiveKnowledgeBasesForRoom(roomId);
       const chunks = kbs.map((kb) =>
         renderKbCatalogMarkdown(kb, this.store.listDocuments(kb.id, { includeDisabled: false })),

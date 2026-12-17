@@ -240,6 +240,8 @@ export function parseZipBuffer(
     if (buf.readUInt32LE(ptr) !== 0x02014b50) {
       throw new Error("Corrupted ZIP Central Directory header");
     }
+    const versionMadeBy = buf.readUInt16LE(ptr + 4);
+    const hostOs = versionMadeBy >>> 8;
     const flags = buf.readUInt16LE(ptr + 8);
     const method = buf.readUInt16LE(ptr + 10);
     const compSize = buf.readUInt32LE(ptr + 20);
@@ -256,9 +258,10 @@ export function parseZipBuffer(
     const rawName = decodeZipName(buf.subarray(nameStart, nameEnd), (flags & 0x0800) !== 0);
     ptr = nameEnd + extraLen + commentLen;
 
-    // Skip directories & symlinks
+    // Skip directories & symlinks (check DOS directory bit only for DOS/NTFS/VFAT creators)
     const unixMode = (extAttr >>> 16) & 0o170000;
-    const isDir = rawName.endsWith("/") || (extAttr & 0x10) !== 0 || unixMode === 0o040000;
+    const isDosDir = (hostOs === 0 || hostOs === 10 || hostOs === 14) && (extAttr & 0x10) !== 0;
+    const isDir = rawName.endsWith("/") || isDosDir || unixMode === 0o040000;
     const isSymlink = unixMode === 0o120000;
     if (isDir || isSymlink) {
       if (isSymlink) ignoredCount += 1;
@@ -291,20 +294,28 @@ export function parseZipBuffer(
       throw new Error(`Archive contains too many supported files (limit: ${maxFiles})`);
     }
 
-    // Anti zip-bomb expansion check
+    // Anti zip-bomb expansion pre-check based on declared header
     if (compSize > 0 && uncompSize / compSize > 200 && uncompSize > 8 * 1024 * 1024) {
       throw new Error(`Suspicious compression ratio rejected for '${relPath}'`);
     }
 
-    totalUncompressed += uncompSize;
-    if (totalUncompressed > maxTotalBytes) {
-      throw new Error(
-        `Archive uncompressed size exceeds limit (${Math.round(maxTotalBytes / 1024 / 1024)} MiB)`,
-      );
+    if (!extractData) {
+      totalUncompressed += uncompSize;
+      if (totalUncompressed > maxTotalBytes) {
+        throw new Error(
+          `Archive uncompressed size exceeds limit (${Math.round(maxTotalBytes / 1024 / 1024)} MiB)`,
+        );
+      }
     }
 
     let data = null;
     if (extractData) {
+      const remainingBudget = maxTotalBytes - totalUncompressed;
+      if (remainingBudget < 0) {
+        throw new Error(
+          `Archive uncompressed size exceeds limit (${Math.round(maxTotalBytes / 1024 / 1024)} MiB)`,
+        );
+      }
       if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
         throw new Error(`Corrupted ZIP local header for '${relPath}'`);
       }
@@ -316,13 +327,45 @@ export function parseZipBuffer(
         throw new Error(`Truncated ZIP entry data for '${relPath}'`);
       }
       const rawSlice = buf.subarray(dataStart, dataEnd);
+      const maxAllowedThisFile = Math.min(maxFileBytes, remainingBudget);
       if (method === 0) {
+        if (rawSlice.byteLength > maxAllowedThisFile) {
+          throw new Error(
+            rawSlice.byteLength > maxFileBytes
+              ? `Extracted file '${relPath}' exceeds per-file limit`
+              : `Archive uncompressed size exceeds limit (${Math.round(maxTotalBytes / 1024 / 1024)} MiB)`,
+          );
+        }
         data = Buffer.from(rawSlice);
       } else {
-        data = zlib.inflateRawSync(rawSlice, { maxOutputLength: maxFileBytes });
+        try {
+          data = zlib.inflateRawSync(rawSlice, { maxOutputLength: maxAllowedThisFile });
+        } catch (err) {
+          if (
+            err?.code === "ERR_BUFFER_OUT_OF_BOUNDS" ||
+            /maxOutputLength|Cannot create a Buffer|limit/iu.test(String(err?.message || ""))
+          ) {
+            throw new Error(
+              remainingBudget < maxFileBytes
+                ? `Archive uncompressed size exceeds limit (${Math.round(maxTotalBytes / 1024 / 1024)} MiB)`
+                : `Extracted file '${relPath}' exceeds per-file limit`,
+            );
+          }
+          throw err;
+        }
       }
-      if (data.byteLength > maxFileBytes) {
+      const actualSize = data.byteLength;
+      if (actualSize > maxFileBytes) {
         throw new Error(`Extracted file '${relPath}' exceeds per-file limit`);
+      }
+      if (compSize > 0 && actualSize / compSize > 200 && actualSize > 8 * 1024 * 1024) {
+        throw new Error(`Suspicious compression ratio rejected for '${relPath}'`);
+      }
+      totalUncompressed += actualSize;
+      if (totalUncompressed > maxTotalBytes) {
+        throw new Error(
+          `Archive uncompressed size exceeds limit (${Math.round(maxTotalBytes / 1024 / 1024)} MiB)`,
+        );
       }
     }
 
@@ -357,18 +400,22 @@ function parseTarOctal(buf, start, length) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-function parsePaxHeaders(paxText) {
+function parsePaxHeaders(paxBuf) {
+  const buf = Buffer.isBuffer(paxBuf) ? paxBuf : Buffer.from(String(paxBuf ?? ""), "utf8");
   const out = {};
   let idx = 0;
-  while (idx < paxText.length) {
-    const sp = paxText.indexOf(" ", idx);
+  while (idx < buf.length) {
+    const sp = buf.indexOf(0x20, idx);
     if (sp < 0) break;
-    const len = parseInt(paxText.slice(idx, sp), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const record = paxText.slice(sp + 1, idx + len).replace(/\n$/u, "");
-    const eq = record.indexOf("=");
-    if (eq > 0) {
-      out[record.slice(0, eq)] = record.slice(eq + 1);
+    const len = parseInt(buf.subarray(idx, sp).toString("ascii"), 10);
+    if (!Number.isFinite(len) || len <= 0 || idx + len > buf.length) break;
+    let recEnd = idx + len;
+    if (recEnd > sp + 1 && buf[recEnd - 1] === 0x0a) recEnd -= 1;
+    const eq = buf.indexOf(0x3d, sp + 1);
+    if (eq > sp && eq < recEnd) {
+      const key = buf.subarray(sp + 1, eq).toString("utf8");
+      const val = buf.subarray(eq + 1, recEnd).toString("utf8");
+      out[key] = val;
     }
     idx += len;
   }
@@ -399,6 +446,7 @@ export function parseTarBuffer(
   let totalUncompressed = 0;
   let offset = 0;
   let pendingLongName = "";
+  let globalPax = {};
   let pendingPax = null;
 
   while (offset + 512 <= tarBuf.length) {
@@ -415,8 +463,18 @@ export function parseTarBuffer(
 
     const rawNameField = header.subarray(0, 100).toString("utf8").replace(/\0.*$/u, "");
     const prefixField = header.subarray(345, 500).toString("utf8").replace(/\0.*$/u, "");
-    const size = parseTarOctal(header, 124, 12);
+    const octalSize = parseTarOctal(header, 124, 12);
     const typeFlag = String.fromCharCode(header[156] || 48);
+
+    const isMetaRecord = typeFlag === "L" || typeFlag === "x" || typeFlag === "g";
+    const effectivePax = !isMetaRecord
+      ? pendingPax
+        ? { ...globalPax, ...pendingPax }
+        : globalPax
+      : null;
+    const paxSize =
+      effectivePax && effectivePax.size !== undefined ? Number(effectivePax.size) : NaN;
+    const size = Number.isFinite(paxSize) && paxSize >= 0 ? paxSize : octalSize;
 
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
@@ -431,13 +489,17 @@ export function parseTarBuffer(
       continue;
     }
     if (typeFlag === "x" || typeFlag === "g") {
-      const pax = parsePaxHeaders(tarBuf.subarray(dataStart, dataEnd).toString("utf8"));
-      if (typeFlag === "x") pendingPax = pax;
+      const pax = parsePaxHeaders(tarBuf.subarray(dataStart, dataEnd));
+      if (typeFlag === "g") {
+        globalPax = { ...globalPax, ...pax };
+      } else {
+        pendingPax = { ...(pendingPax || {}), ...pax };
+      }
       continue;
     }
 
     const fullName =
-      pendingPax?.path ||
+      effectivePax?.path ||
       pendingLongName ||
       (prefixField ? `${prefixField}/${rawNameField}` : rawNameField);
     pendingLongName = "";
@@ -490,20 +552,31 @@ export function parseTarBuffer(
 }
 
 function normalizeArchiveEntries(entries, meta) {
+  // Deduplicate identical relative paths (last entry wins, matching standard tar/zip extractors)
+  const dedupedMap = new Map();
+  let duplicateIgnored = 0;
+  for (const e of entries) {
+    if (dedupedMap.has(e.relPath)) {
+      duplicateIgnored += 1;
+    }
+    dedupedMap.set(e.relPath, e);
+  }
+  const uniqueEntries = [...dedupedMap.values()];
+
   // Detect single wrapping root folder (e.g. "handbook/docs/a.md" -> rootName = "handbook")
   let commonRoot = "";
-  if (entries.length > 0 && entries.every((e) => e.relPath.includes("/"))) {
-    const firstRoot = entries[0].relPath.split("/")[0];
-    if (firstRoot && entries.every((e) => e.relPath.startsWith(`${firstRoot}/`))) {
+  if (uniqueEntries.length > 0 && uniqueEntries.every((e) => e.relPath.includes("/"))) {
+    const firstRoot = uniqueEntries[0].relPath.split("/")[0];
+    if (firstRoot && uniqueEntries.every((e) => e.relPath.startsWith(`${firstRoot}/`))) {
       commonRoot = firstRoot;
     }
   }
   const normalizedEntries = commonRoot
-    ? entries.map((e) => ({
+    ? uniqueEntries.map((e) => ({
         ...e,
         relPath: e.relPath.slice(commonRoot.length + 1),
       }))
-    : entries;
+    : uniqueEntries;
 
   const extCounts = {};
   let totalBytes = 0;
@@ -519,7 +592,7 @@ function normalizeArchiveEntries(entries, meta) {
     fileCount: normalizedEntries.length,
     totalBytes,
     extCounts,
-    ignoredCount: meta.ignoredCount || 0,
+    ignoredCount: (meta.ignoredCount || 0) + duplicateIgnored,
     unsupportedCount: meta.unsupportedCount || 0,
   };
 }

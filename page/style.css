@@ -233,6 +233,11 @@
   color: #ffffff;
 }
 
+.ekb-root[data-ekb-theme="dark"] .ekb-btn-primary,
+.ekb-root[data-ekb-theme="dark"] .ekb-subtab.active {
+  color: #042f2e;
+}
+
 .ekb-btn-primary:hover:not(:disabled) {
   background: var(--ekb-accent-strong);
   border-color: var(--ekb-accent-strong);
@@ -457,7 +462,10 @@
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
+  min-width: 0;
+  word-break: break-word;
 }
 
 .ekb-doc-title-btn:hover {
@@ -1061,4 +1069,37 @@
 .ekb-mem-item.selected {
   border-color: var(--ekb-indigo);
   background: var(--ekb-indigo-soft);
+}
+
+/* v1.2.1 Responsive & Dark Contrast Polish */
+.ekb-root[data-ekb-theme="dark"] .ekb-select option {
+  background: #121a23;
+  color: #e6edf5;
+}
+
+@media (max-width: 640px) {
+  .ekb-shell {
+    padding: 12px 12px 28px;
+  }
+  .ekb-card {
+    padding: 12px;
+  }
+  .ekb-drawer {
+    width: 100vw;
+  }
+  .ekb-drawer-head,
+  .ekb-drawer-body,
+  .ekb-drawer-foot {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .ekb-doc-head {
+    flex-wrap: wrap;
+  }
+  .ekb-toolbar .ekb-input {
+    flex: 1 1 100%;
+  }
+  .ekb-subtabs {
+    flex-wrap: wrap;
+  }
 }

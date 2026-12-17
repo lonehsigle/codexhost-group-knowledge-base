@@ -165,6 +165,11 @@ export class GroupMemoryBridge {
     let db;
     try {
       db = new DatabaseSync(this.dbPath, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 1500;");
+      } catch {
+        // Ignore if SQLite build rejects pragma in read-only mode
+      }
       return fn(db);
     } catch {
       return null;
@@ -309,8 +314,9 @@ export class GroupMemoryBridge {
   searchMemories({
     query = "",
     roomId = "",
+    projectPath = "",
     includeGlobal = true,
-    includeProjects = true,
+    includeProjects = undefined,
     topK = 5,
     minScore = 0.16,
   } = {}) {
@@ -321,6 +327,11 @@ export class GroupMemoryBridge {
     if (terms.length === 0) return [];
 
     const normRoomScope = roomId ? `group:${String(roomId).trim().toLowerCase()}` : "";
+    const allowAllProjects =
+      includeProjects !== undefined ? Boolean(includeProjects) : !normRoomScope;
+    const normProjectPath = projectPath
+      ? path.resolve(String(projectPath).trim()).replace(/\/+$/u, "").toLowerCase()
+      : "";
 
     const hits = this.#withReadOnlyDb((db) => {
       const rows = db
@@ -329,13 +340,23 @@ export class GroupMemoryBridge {
 
       const scored = [];
       for (const r of rows) {
-        const isCurrentRoom = Boolean(normRoomScope && r.scope.toLowerCase() === normRoomScope);
-        const isGlobal = r.scope === "global";
-        const isProjectOrAgent = r.scope.startsWith("project:") || r.scope.startsWith("agent:");
+        const scopeLower = String(r.scope || "").toLowerCase();
+        const isCurrentRoom = Boolean(normRoomScope && scopeLower === normRoomScope);
+        const isGlobal = scopeLower === "global";
+        const isProjectOrAgent = scopeLower.startsWith("project:") || scopeLower.startsWith("agent:");
+        const matchesRoomProject =
+          Boolean(normProjectPath) &&
+          scopeLower.startsWith("project:") &&
+          scopeLower.slice("project:".length).replace(/\/+$/u, "") === normProjectPath;
 
-        // Scope isolation: never leak another group room's memories when roomId is specified
+        // Scope isolation: never leak another group room's or unrelated project's memories when roomId is specified
         if (normRoomScope) {
-          if (!isCurrentRoom && !(includeGlobal && isGlobal) && !(includeProjects && isProjectOrAgent)) {
+          if (
+            !isCurrentRoom &&
+            !(includeGlobal && isGlobal) &&
+            !matchesRoomProject &&
+            !(allowAllProjects && isProjectOrAgent)
+          ) {
             continue;
           }
         }
@@ -398,12 +419,13 @@ export class GroupMemoryBridge {
     return hits || [];
   }
 
-  findCluesForGap({ query = "", roomId = "", limit = 3 } = {}) {
+  findCluesForGap({ query = "", roomId = "", projectPath = "", limit = 3 } = {}) {
     return this.searchMemories({
       query,
       roomId,
+      projectPath,
       includeGlobal: true,
-      includeProjects: true,
+      includeProjects: roomId ? false : true,
       topK: limit,
       minScore: 0.14,
     });
@@ -463,6 +485,16 @@ export function splitKbNavSection(content, roomId) {
   return { before: trimmedBefore, after, found: true, edited: false };
 }
 
+function sanitizeNavInlineText(text, maxLen = 80) {
+  return String(text ?? "")
+    .replace(/<!--/gu, "")
+    .replace(/-->/gu, "")
+    .replace(/[\r\n]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
 /**
  * Builds a compact, high-signal External Brain Navigation Card for Group Shared Memory.
  * Designed to fit comfortably alongside `group-memory` inside CodexHost's ~4 KiB limit.
@@ -474,10 +506,25 @@ export function buildKbNavigationCardBody({
   openGapCount = 0,
   locale = "zh-CN",
   maxBytes = 900,
+  compactLevel = "full",
 } = {}) {
   const isZh = String(locale || "zh-CN").toLowerCase().startsWith("zh");
+  const safeRoomId = sanitizeNavInlineText(roomId, 64);
   const lines = [];
   lines.push(isZh ? "### 外脑知识库导航（External Brain MCP）" : "### External Brain Knowledge Base (MCP)");
+
+  if (compactLevel === "minimal") {
+    const names = mountedKbs
+      .slice(0, 3)
+      .map((kb) => `${sanitizeNavInlineText(kb.name, 24)}(\`/${sanitizeNavInlineText(kb.slug, 24)}\`)`)
+      .join("、");
+    lines.push(
+      isZh
+        ? `- 外脑：${names || "未挂载"}；查资料调 \`kb_search(query, roomId="${safeRoomId}")\``
+        : `- KBs: ${names || "none"}; query via \`kb_search(query, roomId="${safeRoomId}")\``,
+    );
+    return `${lines.join("\n")}\n`;
+  }
 
   if (mountedKbs.length === 0) {
     lines.push(
@@ -486,25 +533,40 @@ export function buildKbNavigationCardBody({
         : "- No knowledge base mounted for this group yet.",
     );
   } else {
+    const kbLimit = compactLevel === "compact" ? 3 : 4;
     const kbSummary = mountedKbs
-      .slice(0, 4)
+      .slice(0, kbLimit)
       .map((kb) => {
-        const ctxHint = kb.agentContext ? `：${kb.agentContext.slice(0, 48)}` : "";
-        return `**${kb.name}**(\`/${kb.slug}\`, ${kb.docCount ?? kb.stats?.docCount ?? 0}卡${ctxHint})`;
+        const safeName = sanitizeNavInlineText(kb.name, 36);
+        const safeSlug = sanitizeNavInlineText(kb.slug, 36);
+        const safeCtx =
+          compactLevel === "full" && kb.agentContext
+            ? sanitizeNavInlineText(kb.agentContext, 48)
+            : "";
+        const ctxHint = safeCtx ? `：${safeCtx}` : "";
+        return `**${safeName}**(\`/${safeSlug}\`, ${kb.docCount ?? kb.stats?.docCount ?? 0}卡${ctxHint})`;
       })
       .join("；");
     lines.push(isZh ? `- 已挂载：${kbSummary}` : `- Mounted: ${kbSummary}`);
   }
 
   // Include top high-signal docs / Folder MOCs within byte budget
-  const ruleLine = isZh
-    ? `- 检索守则：查规范/PDF/目录先调 \`kb_search(query, roomId="${roomId}")\` → \`kb_batch_get\` → \`kb_read_content\`；PDF 直接读返回的 \`filePath\`。${openGapCount > 0 ? `（待补缺口 ${openGapCount}）` : ""}`
-    : `- Workflow: call \`kb_search(query, roomId="${roomId}")\` → \`kb_batch_get\` → \`kb_read_content\`; read PDFs via \`filePath\`.${openGapCount > 0 ? ` (${openGapCount} open gaps)` : ""}`;
+  const ruleLine =
+    compactLevel === "compact"
+      ? isZh
+        ? `- 检索：\`kb_search(query, roomId="${safeRoomId}")\` → \`kb_batch_get\` / 直读 PDF \`filePath\`。`
+        : `- Search: \`kb_search(query, roomId="${safeRoomId}")\` → \`kb_batch_get\` / PDF \`filePath\`.`
+      : isZh
+        ? `- 检索守则：查规范/PDF/目录先调 \`kb_search(query, roomId="${safeRoomId}")\` → \`kb_batch_get\` → \`kb_read_content\`；PDF 直接读返回的 \`filePath\`。${openGapCount > 0 ? `（待补缺口 ${openGapCount}）` : ""}`
+        : `- Workflow: call \`kb_search(query, roomId="${safeRoomId}")\` → \`kb_batch_get\` → \`kb_read_content\`; read PDFs via \`filePath\`.${openGapCount > 0 ? ` (${openGapCount} open gaps)` : ""}`;
   lines.push(ruleLine);
 
+  const docLimit = compactLevel === "compact" ? 2 : 6;
   const selectedDocs = [];
-  for (const d of topDocs.slice(0, 6)) {
-    const line = `  - \`[${d.shortId}]\` ${d.title}`;
+  for (const d of topDocs.slice(0, docLimit)) {
+    const safeTitle = sanitizeNavInlineText(d.title, 60);
+    const safeShort = sanitizeNavInlineText(d.shortId, 24);
+    const line = `  - \`[${safeShort}]\` ${safeTitle}`;
     const candidate = `${[...lines, isZh ? "- 权威速查：" : "- Key Index Cards:", ...selectedDocs, line].join("\n")}\n`;
     if (Buffer.byteLength(candidate, "utf8") > maxBytes) break;
     selectedDocs.push(line);
@@ -515,6 +577,71 @@ export function buildKbNavigationCardBody({
   }
 
   return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Dynamically adapts navigation card verbosity (full -> compact -> minimal)
+ * to fit within remaining byte budget alongside human notes and `group-memory`.
+ */
+export function buildAdaptiveKbNavCard({
+  roomId = "",
+  currentContent = "",
+  mountedKbs = [],
+  topDocs = [],
+  openGapCount = 0,
+  locale = "zh-CN",
+  limit = 4096,
+  maxBytes = 900,
+  remove = false,
+} = {}) {
+  if (remove) {
+    return {
+      compactLevel: "removed",
+      sectionBody: "",
+      ...projectKbNavCard({ roomId, currentContent, sectionBody: "", limit, remove: true }),
+    };
+  }
+  const safeLimit = Number.isInteger(limit) && limit >= 1024 && limit <= 262144 ? limit : 4096;
+  const split = splitKbNavSection(currentContent, roomId);
+  if (split.edited) {
+    return {
+      compactLevel: "full",
+      sectionBody: "",
+      ...projectKbNavCard({ roomId, currentContent, sectionBody: "", limit: safeLimit }),
+    };
+  }
+  const baseBytes = Buffer.byteLength(`${split.before}${split.after}`, "utf8");
+  const markerOverhead = 120; // `<!-- group-kb:v1:2:<64-hex> -->\n` + `<!-- group-kb:end -->` + gap
+  const availableBodyBytes = Math.max(0, safeLimit - baseBytes - markerOverhead);
+
+  const attempts = [
+    { level: "full", budget: Math.min(Number(maxBytes) || 900, Math.max(200, availableBodyBytes)) },
+    { level: "compact", budget: Math.min(560, Math.max(160, availableBodyBytes)) },
+    { level: "minimal", budget: Math.min(320, Math.max(120, availableBodyBytes)) },
+  ];
+
+  let lastResult = null;
+  for (const attempt of attempts) {
+    const body = buildKbNavigationCardBody({
+      roomId,
+      mountedKbs,
+      topDocs,
+      openGapCount,
+      locale,
+      maxBytes: attempt.budget,
+      compactLevel: attempt.level,
+    });
+    const projection = projectKbNavCard({
+      roomId,
+      currentContent,
+      sectionBody: body,
+      limit: safeLimit,
+      remove: false,
+    });
+    lastResult = { compactLevel: attempt.level, sectionBody: body, ...projection };
+    if (projection.ok) return lastResult;
+  }
+  return lastResult;
 }
 
 /**

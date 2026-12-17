@@ -355,6 +355,15 @@ export async function embedKnowledgeBase(store, kbIdOrSlug, { profile = null, fe
   };
 }
 
+function normalizeRerankScore(rawScore) {
+  const n = Number(rawScore);
+  if (!Number.isFinite(n)) return 0;
+  if (n >= 0 && n <= 1) return Number(n.toFixed(4));
+  // Normalize raw logits (e.g. from vLLM / BGE rerankers) into (0, 1) via sigmoid
+  const clamped = Math.max(-20, Math.min(20, n));
+  return Number((1 / (1 + Math.exp(-clamped))).toFixed(4));
+}
+
 /**
  * Executes dual-mode search across a list of knowledge bases (supporting Hit Test & MCP `kb_search`).
  */
@@ -364,6 +373,7 @@ export async function searchKnowledgeBases(
     query,
     kbIds = [],
     roomId = "",
+    roomProjectPath = "",
     mode = "auto", // auto | index | vector | hybrid
     topK = 6,
     minScore = null,
@@ -377,6 +387,7 @@ export async function searchKnowledgeBases(
     trackHits = false,
     groupMemoryBridge = null,
     includeGroupMemory = true,
+    includeProjectMemories = undefined,
     fetchImpl = fetch,
   } = {},
 ) {
@@ -572,10 +583,15 @@ export async function searchKnowledgeBases(
       finalScore = kw.keywordScore;
     }
 
-    if (finalScore < threshold) continue;
-
     const reasons = [...(kw?.reasons || [])];
     if (vec) reasons.push("vector");
+    if (doc.status === "missing") {
+      // Deprioritize documents whose local source file is currently missing
+      finalScore = Number((finalScore * 0.55).toFixed(4));
+      reasons.push("file_missing");
+    }
+
+    if (finalScore < threshold) continue;
 
     combined.push({
       docId: doc.id,
@@ -629,13 +645,17 @@ export async function searchKnowledgeBases(
         for (const r of ranked) {
           const item = topCandidates[r.index];
           if (!item) continue;
+          const normalized = normalizeRerankScore(r.score);
+          const adjusted =
+            item.status === "missing" ? Number((normalized * 0.55).toFixed(4)) : normalized;
           reordered.push({
             ...item,
-            rerankScore: Number(r.score.toFixed(4)),
-            score: Number(r.score.toFixed(4)),
+            rerankScore: normalized,
+            score: adjusted,
             reasons: [...new Set([...item.reasons, "rerank"])],
           });
         }
+        reordered.sort((a, b) => b.score - a.score);
         topCandidates = reordered;
       }
     } catch (err) {
@@ -685,8 +705,10 @@ export async function searchKnowledgeBases(
       memoryHits = groupMemoryBridge.searchMemories({
         query: cleanQuery,
         roomId: roomId || "",
+        projectPath: roomProjectPath || "",
         includeGlobal: true,
-        includeProjects: true,
+        includeProjects:
+          includeProjectMemories !== undefined ? Boolean(includeProjectMemories) : !roomId,
         topK: 5,
       });
       memoryOverrides = memoryHits.filter((m) => m.isOverrideAlert);
@@ -760,10 +782,17 @@ export function formatSearchHitsMarkdown(result) {
 
   for (let i = 0; i < result.hits.length; i += 1) {
     const h = result.hits[i];
+    const missingBadge = h.status === "missing" ? " [FILE MISSING]" : "";
     lines.push(
-      `\n${i + 1}. [${h.shortId}] **${h.title}** (KB: ${h.kbName} | score: ${h.score} | type: ${h.ext || h.sourceType} | mode: ${h.parseMode} | v${h.version || 1})`,
+      `\n${i + 1}. [${h.shortId}] **${h.title}**${missingBadge} (KB: ${h.kbName} | score: ${h.score} | type: ${h.ext || h.sourceType} | mode: ${h.parseMode} | v${h.version || 1})`,
     );
-    if (h.filePath) lines.push(`   - Path: \`${h.filePath}\``);
+    if (h.filePath) {
+      lines.push(
+        h.status === "missing"
+          ? `   - Path: \`${h.filePath}\` ⚠️ (local source file currently missing; rely on index card summary or sync folder)`
+          : `   - Path: \`${h.filePath}\``,
+      );
+    }
     if (h.summary) lines.push(`   - Summary: ${h.summary}`);
     if (h.tags?.length) lines.push(`   - Tags: ${h.tags.join(", ")}`);
     if (h.links?.length) lines.push(`   - Links: ${h.links.slice(0, 6).map((l) => `[[${l}]]`).join(", ")}`);

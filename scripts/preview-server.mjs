@@ -79,6 +79,10 @@ await writeFile(
   path.join(sampleFolderDir, "specs", "settlement-spec-v3.pdf"),
   Buffer.from("%PDF-1.4\n% Settlement v3 unparsed binary PDF\n%%EOF\n"),
 );
+await writeFile(
+  path.join(sampleFolderDir, "architecture", "verify-signature.ts"),
+  "export function verifyWebhookSig(payload: string, sig: string): boolean {\n  return payload.length > 0 && sig.startsWith('sha256=');\n}\n",
+);
 await writeFile(path.join(sampleFolderDir, ".DS_Store"), Buffer.from([0, 0, 0, 1]));
 
 // Seed two mock CodexHost group rooms
@@ -362,10 +366,13 @@ const htmlShell = `<!doctype html>
     <aside class="preview-side">
       <div class="preview-side-bar">
         <span>CH Web 群聊右侧栏模拟</span>
-        <select id="room-switcher" style="font-size:11px">
-          <option value="${room1Id}">核心后端架构群</option>
-          <option value="${room2Id}">产品需求评审群</option>
-        </select>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button id="theme-toggle" type="button" style="font-size:11px;cursor:pointer">切换暗黑</button>
+          <select id="room-switcher" style="font-size:11px">
+            <option value="${room1Id}">核心后端架构群</option>
+            <option value="${room2Id}">产品需求评审群</option>
+          </select>
+        </div>
       </div>
       <div id="sidebar-root"></div>
     </aside>
@@ -387,11 +394,31 @@ const htmlShell = `<!doctype html>
       }
     };
 
+    const schemeListeners = new Set();
+    let currentScheme = "light";
+    const themeBtn = document.getElementById("theme-toggle");
+    themeBtn.addEventListener("click", () => {
+      currentScheme = currentScheme === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", currentScheme);
+      document.body.style.background = currentScheme === "dark" ? "#0b1117" : "#eef2f6";
+      const side = document.querySelector(".preview-side");
+      if (side) {
+        side.style.background = currentScheme === "dark" ? "#121a23" : "#ffffff";
+        side.style.color = currentScheme === "dark" ? "#e6edf5" : "#0f172a";
+      }
+      themeBtn.textContent = currentScheme === "dark" ? "切换浅色" : "切换暗黑";
+      for (const fn of schemeListeners) fn(currentScheme);
+    });
+
     await mount(document.getElementById("page-root"), {
       id: "group-knowledge-base",
       locale: "zh-CN",
-      colorScheme: "light",
+      colorScheme: currentScheme,
       backend,
+      onColorSchemeChange(cb) {
+        schemeListeners.add(cb);
+        return () => schemeListeners.delete(cb);
+      },
     });
 
     const sessionListeners = new Set();

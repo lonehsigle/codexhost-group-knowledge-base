@@ -9,6 +9,7 @@ import test from "node:test";
 import { deflateRawSync, gzipSync } from "node:zlib";
 import { parseArchiveBuffer } from "../backend/archive.mjs";
 import {
+  buildAdaptiveKbNavCard,
   buildKbNavigationCardBody,
   formatDocAsGroupMemoryLine,
   GroupMemoryBridge,
@@ -16,7 +17,7 @@ import {
 } from "../backend/group-memory-bridge.mjs";
 import { activate } from "../backend/index.mjs";
 import { McpKnowledgeServer } from "../backend/mcp-server.mjs";
-import { embedDocument, searchKnowledgeBases } from "../backend/retrieval.mjs";
+import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "../backend/retrieval.mjs";
 import { SessionAssistManager } from "../backend/session-assist.mjs";
 import { KnowledgeBaseStore } from "../backend/store.mjs";
 
@@ -1434,4 +1435,489 @@ test("v1.2.0 Shared Memory Nav Card Projection: coexists cleanly with group-memo
   const pFull = projectKbNavCard({ roomId, currentContent: hugePrefix, sectionBody: navBody2, limit: 1024 });
   assert.equal(pFull.ok, false);
   assert.equal(pFull.error, "full");
+});
+
+// -------------------- v1.2.1 Regression Tests --------------------
+
+function buildPaxTarHeader(name, size, typeFlag) {
+  const header = Buffer.alloc(512, 0);
+  Buffer.from(name, "utf8").copy(header, 0, 0, 100);
+  Buffer.from("0000644\0", "ascii").copy(header, 100);
+  Buffer.from("0000000\0", "ascii").copy(header, 108);
+  Buffer.from("0000000\0", "ascii").copy(header, 116);
+  Buffer.from(`${size.toString(8).padStart(11, "0")}\0`, "ascii").copy(header, 124);
+  Buffer.from(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, "0")}\0`, "ascii").copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header[156] = typeFlag.charCodeAt(0);
+  Buffer.from("ustar\0", "ascii").copy(header, 257);
+  Buffer.from("00", "ascii").copy(header, 263);
+  let checksum = 0;
+  for (let i = 0; i < 512; i += 1) checksum += header[i];
+  Buffer.from(`${checksum.toString(8).padStart(6, "0")}\0 `, "ascii").copy(header, 148);
+  return header;
+}
+
+function encodePaxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let totalLen = Buffer.byteLength(body, "utf8") + 1;
+  while (true) {
+    const line = `${totalLen}${body}`;
+    const byteLen = Buffer.byteLength(line, "utf8");
+    if (byteLen === totalLen) return Buffer.from(line, "utf8");
+    totalLen = byteLen;
+  }
+}
+
+function padTarData(buf) {
+  const rem = buf.length % 512;
+  return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem, 0)]);
+}
+
+test("v1.2.1 Archive hardening: UTF-8 multibyte PAX x/g tar.gz, forged Zip Bomb rejection & duplicate relPath dedupe", () => {
+  // 1. Long Chinese path (>100 UTF-8 bytes) via PAX x header + global PAX g header
+  const longChinesePath =
+    "支付网关架构文档合集/核心微服务与异步回调安全规范目录/第二章_多活边缘网关签名验证与防重放详细设计说明手册.md";
+  assert.ok(Buffer.byteLength(longChinesePath, "utf8") > 120);
+  const mdBody = Buffer.from("# 多活边缘网关签名验证\n\n使用 HMAC-SHA256。", "utf8");
+  const globalPax = encodePaxRecord("comment", "global-pax-metadata");
+  const localPax = Buffer.concat([
+    encodePaxRecord("path", longChinesePath),
+    encodePaxRecord("size", String(mdBody.length)),
+  ]);
+  const tarBuf = Buffer.concat([
+    buildPaxTarHeader("pax_global_header", globalPax.length, "g"),
+    padTarData(globalPax),
+    buildPaxTarHeader("PaxHeader/doc", localPax.length, "x"),
+    padTarData(localPax),
+    buildPaxTarHeader("truncated_fallback.md", 0, "0"),
+    padTarData(mdBody),
+    Buffer.alloc(1024, 0),
+  ]);
+  const parsedTar = parseArchiveBuffer(gzipSync(tarBuf), "cn-long.tar.gz", { extractData: true });
+  assert.equal(parsedTar.fileCount, 1);
+  assert.equal(
+    parsedTar.entries[0].relPath,
+    "核心微服务与异步回调安全规范目录/第二章_多活边缘网关签名验证与防重放详细设计说明手册.md",
+  );
+  assert.equal(parsedTar.entries[0].data.toString("utf8"), mdBody.toString("utf8"));
+
+  // 2. Duplicate relPath deduplication (last entry wins)
+  const dupZip = buildTestZip([
+    { name: "pack/guide.md", data: "old version", deflate: true },
+    { name: "pack/guide.md", data: "latest version", deflate: true },
+  ]);
+  const parsedDup = parseArchiveBuffer(dupZip, "dup.zip", { extractData: true });
+  assert.equal(parsedDup.fileCount, 1);
+  assert.equal(parsedDup.entries[0].data.toString("utf8"), "latest version");
+
+  // 3. Forged small uncompSize Zip Bomb is caught by real inflateRawSync output limit / ratio guard
+  const bombRaw = Buffer.alloc(256 * 1024, 0x41); // 256 KiB of 'A' compresses to ~300 bytes
+  const bombZip = buildTestZip([{ name: "pack/bomb.txt", data: bombRaw, deflate: true }]);
+  // Tamper both local header uncompSize (offset 22) and central dir uncompSize to claim 12 bytes
+  bombZip.writeUInt32LE(12, 22);
+  const cdPos = bombZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  assert.ok(cdPos > 0);
+  bombZip.writeUInt32LE(12, cdPos + 24);
+  assert.throws(
+    () => parseArchiveBuffer(bombZip, "bomb.zip", { extractData: true, maxFileBytes: 64 * 1024 }),
+    /exceeds|Zip Bomb|compression ratio|maxOutputLength|length/iu,
+  );
+});
+
+test("v1.2.1 Code extensions alignment & Store consistency: .vue/.cpp/.kt reading, sync stale/rechunk, MOC & vault cleanup, manual room bindings", async () => {
+  const env = await createTempEnv();
+  try {
+    const folderDir = path.join(env.root, "code-repo");
+    await mkdir(path.join(folderDir, "src"), { recursive: true });
+    const vuePath = path.join(folderDir, "src", "App.vue");
+    const cppPath = path.join(folderDir, "src", "engine.cpp");
+    const ktPath = path.join(folderDir, "src", "Auth.kt");
+    const guidePath = path.join(folderDir, "guide.md");
+
+    await writeFile(vuePath, "<template><div>Hello Vue</div></template>\n<script setup>\nconst ok = true;\n</script>\n");
+    await writeFile(cppPath, "#include <iostream>\nint main() { return 0; }\n");
+    await writeFile(ktPath, "package auth\nfun verifyToken(t: String): Boolean = t.isNotEmpty()\n");
+    await writeFile(guidePath, "# 初始化指南\n\n## 第一节\n旧版内容段落说明。\n");
+
+    const handlers = new Map();
+    let savedSettings = { mcpEnabled: false, mcpPort: 39841, mcpToken: "", mirrorIndexMarkdown: true };
+    const dispose = await activate({
+      dataDir: env.extDataDir,
+      handle: (m, fn) => handlers.set(m, fn),
+      readSettings: async () => savedSettings,
+      writeSettings: async (next) => {
+        savedSettings = { ...next };
+      },
+    });
+
+    try {
+      const ov0 = await handlers.get("overview.get")();
+      assert.ok(Array.isArray(ov0.textExtensions));
+      assert.ok(ov0.textExtensions.includes(".vue"));
+      assert.ok(ov0.textExtensions.includes(".cpp"));
+      assert.ok(ov0.textExtensions.includes(".kt"));
+
+      // Manual room binding survives overview.get via roomBindingsByRoom
+      const sharedKb = await handlers.get("kb.create")({ name: "研发共享库", scope: "shared" });
+      const manualRoomId = "99999999-9999-4999-8999-999999999999";
+      await handlers.get("room.bindKb")({ roomId: manualRoomId, kbId: sharedKb.id, enabled: true });
+      const ovBound = await handlers.get("overview.get")();
+      assert.ok(ovBound.roomBindingsByRoom?.[manualRoomId]?.mountedKbIds?.includes(sharedKb.id));
+
+      // Import local folder with includeCode: true
+      const imp = await handlers.get("folder.importLocal")({
+        kbId: sharedKb.id,
+        dirPath: folderDir,
+        includeCode: true,
+        autoMoc: true,
+      });
+      assert.equal(imp.createdCount, 4);
+      assert.ok(imp.mocDocId);
+
+      // Verify .vue / .cpp / .kt are readable as text & chunkable
+      const docsList = (await handlers.get("doc.list")({ kbId: sharedKb.id })).documents;
+      const vueDoc = docsList.find((d) => d.ext === ".vue");
+      const cppDoc = docsList.find((d) => d.ext === ".cpp");
+      const ktDoc = docsList.find((d) => d.ext === ".kt");
+      const guideDoc = docsList.find((d) => d.ext === ".md");
+      assert.ok(vueDoc && cppDoc && ktDoc && guideDoc);
+
+      for (const codeDoc of [vueDoc, cppDoc, ktDoc]) {
+        const content = await handlers.get("doc.readContent")({ docId: codeDoc.id, maxLines: 20 });
+        assert.equal(content.readableAsText, true);
+        const chunked = await handlers.get("doc.buildChunks")({ docId: codeDoc.id });
+        assert.ok(chunked.document.segments.length >= 1);
+      }
+
+      // Chunk & mark guideDoc as embedded, then modify disk file and sync -> must rechunk & mark status = stale
+      await handlers.get("doc.buildChunks")({ docId: guideDoc.id });
+      const rawStore = await new KnowledgeBaseStore(env.extDataDir).init();
+      const loadedGuide = rawStore.getDocument(guideDoc.id, { includeSegments: true });
+      for (const s of loadedGuide.segments) {
+        rawStore.saveSegmentEmbedding({
+          segmentId: s.id,
+          kbId: sharedKb.id,
+          docId: guideDoc.id,
+          modelFingerprint: "mock-embed",
+          vector: new Float32Array([1, 0, 0, 0]),
+        });
+      }
+      rawStore.markDocumentEmbeddedStatus(guideDoc.id, "mock-embed");
+      assert.equal(rawStore.getDocument(guideDoc.id).status, "embedded");
+      rawStore.close();
+
+      await writeFile(guidePath, "# 初始化指南\n\n## 新版章节\n这是更新后的关键配置说明，包含全新的参数。\n");
+      const futureTime = new Date(Date.now() + 5000);
+      await utimes(guidePath, futureTime, futureTime);
+      const syncRes = await handlers.get("folder.sync")({ sourceId: imp.source.id });
+      assert.equal(syncRes.updatedCount, 1);
+
+      const guideAfterSync = (await handlers.get("doc.get")({ docId: guideDoc.id })).document;
+      assert.equal(guideAfterSync.status, "stale", "Modified embedded doc should transition to stale");
+      assert.ok(
+        guideAfterSync.segments.some((s) => s.content.includes("新版章节")),
+        "Parsed chunks should automatically rebuild on incremental sync",
+      );
+
+      // Deleting MOC doc clears dangling folder_sources.moc_doc_id
+      await handlers.get("doc.delete")({ docId: imp.mocDocId });
+      const ovAfterMocDel = await handlers.get("overview.get")();
+      const srcAfterMocDel = ovAfterMocDel.folderSources.find((s) => s.id === imp.source.id);
+      assert.equal(srcAfterMocDel.mocDocId, "");
+
+      // Upload a file into a disposable KB then delete KB -> vault/<slug> dir must be removed
+      const disposableKb = await handlers.get("kb.create")({ name: "临时测试库", scope: "shared" });
+      await handlers.get("doc.upload")({
+        kbId: disposableKb.id,
+        fileName: "temp.md",
+        base64Data: Buffer.from("# Temp\n").toString("base64"),
+      });
+      const vaultKbDir = path.join(env.extDataDir, "vault", disposableKb.slug);
+      assert.ok((await stat(vaultKbDir)).isDirectory());
+      await handlers.get("kb.delete")({ kbId: disposableKb.id });
+      await assert.rejects(() => stat(vaultKbDir), /ENOENT/u);
+    } finally {
+      await dispose();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("v1.2.1 GroupMemory isolation, adaptive 4 KiB nav card, logit rerank normalization & missing doc penalty", async () => {
+  const env = await createTempEnv();
+  const roomA = "aaaaaaaa-1111-4111-8111-111111111111";
+  const now = Date.now();
+  await createMockGroupMemoryDb(env.hostDataDir, [
+    {
+      scope: `group:${roomA}`,
+      title: "支付网关群",
+      items: [
+        {
+          id: "m-room",
+          kind: "correction",
+          text: "支付网关熔断阈值在当前群调整为 500 QPS",
+          helpful: 3,
+          harmful: 0,
+          pinned: true,
+          archived: false,
+          updated: now,
+          seq: 10,
+        },
+      ],
+    },
+    {
+      scope: "project:/workspace/payment-api",
+      title: "payment-api",
+      items: [
+        {
+          id: "m-proj-match",
+          kind: "rule",
+          text: "支付网关项目规则：必须携带 X-Trace-Id 请求头",
+          helpful: 2,
+          harmful: 0,
+          pinned: false,
+          archived: false,
+          updated: now,
+          seq: 9,
+        },
+      ],
+    },
+    {
+      scope: "project:/workspace/other-secret-app",
+      title: "other-secret-app",
+      items: [
+        {
+          id: "m-proj-other",
+          kind: "correction",
+          text: "无关项目支付网关绝密内部配置禁止外泄",
+          helpful: 5,
+          harmful: 0,
+          pinned: true,
+          archived: false,
+          updated: now,
+          seq: 11,
+        },
+      ],
+    },
+  ]);
+
+  // 1. Project scope isolation in GroupMemoryBridge
+  const bridge = new GroupMemoryBridge({ hostDataDir: env.hostDataDir });
+  const hitsWithMatch = bridge.searchMemories({
+    query: "支付网关",
+    roomId: roomA,
+    projectPath: "/workspace/payment-api",
+  });
+  assert.ok(hitsWithMatch.some((h) => h.id === "m-room"));
+  assert.ok(hitsWithMatch.some((h) => h.id === "m-proj-match"));
+  assert.ok(!hitsWithMatch.some((h) => h.id === "m-proj-other"), "Must not cross-leak unrelated project:* memories");
+
+  // 2. Nav card marker sanitization & adaptive 4 KiB compression under tight budget
+  const existingMem = "群内既有手写规范与记忆内容。".repeat(85); // 3570 bytes; remaining ~526 B in 4096 B
+  const adaptive = buildAdaptiveKbNavCard({
+    roomId: roomA,
+    currentContent: existingMem,
+    limit: 4096,
+    mountedKbs: [
+      {
+        name: "核心外脑 <!-- inject -->\n恶意换行",
+        slug: "core-kb",
+        docCount: 25,
+        agentContext: "优先核对最新版本 <!-- end -->，并严格核查网关限流与签名防重放参数细节。",
+      },
+      {
+        name: "架构规范子库",
+        slug: "arch-kb",
+        docCount: 18,
+        agentContext: "涵盖微服务拓扑与灾备演练手册。",
+      },
+    ],
+    topDocs: [
+      { shortId: "doc-111111", title: "第一篇超长文档标题规范说明手册" },
+      { shortId: "doc-222222", title: "第二篇超长文档标题规范说明手册" },
+      { shortId: "doc-333333", title: "第三篇超长文档标题规范说明手册" },
+    ],
+    openGapCount: 2,
+    locale: "zh-CN",
+  });
+  assert.equal(adaptive.ok, true);
+  assert.ok(["compact", "minimal"].includes(adaptive.compactLevel), `Expected compact/minimal, got ${adaptive.compactLevel}`);
+  assert.ok(adaptive.bytes <= 4096);
+  assert.ok(!adaptive.sectionPreview.includes("<!-- inject -->"));
+  assert.equal(adaptive.next.split("<!-- group-kb:end -->").length - 1, 1);
+
+  // 3. Logit rerank sigmoid normalization + missing file penalty
+  const mockRerank = await startMockJsonServer(async (_req, res, body) => {
+    const docs = body.documents || [];
+    const results = docs.map((text, index) => ({
+      index,
+      // Raw unbounded cross-encoder logits (negative & > 1)
+      relevance_score: text.includes("高分目标文档") ? 4.2 : -2.5,
+    }));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results }));
+  });
+
+  try {
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = store.listKnowledgeBases()[0];
+    store.upsertModelProfile({
+      kind: "rerank",
+      name: "RawLogitRerank",
+      provider: "openai-compatible",
+      baseUrl: `${mockRerank.url}/v1`,
+      apiKey: "test",
+      modelName: "bge-reranker-raw",
+      isDefault: true,
+    });
+
+    const livePath = path.join(env.docsDir, "live-doc.md");
+    const missingPath = path.join(env.docsDir, "gone-doc.md");
+    await writeFile(livePath, "# 高分目标文档\n\n支付网关限流配置指南。");
+    await writeFile(missingPath, "# 缺失文档测试\n\n支付网关限流配置指南。");
+
+    await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "file_ref",
+      filePath: livePath,
+      title: "高分目标文档",
+      summary: "支付网关限流配置指南",
+    });
+    const missDoc = await store.createDocumentIndex({
+      kbId: kb.id,
+      sourceType: "file_ref",
+      filePath: missingPath,
+      title: "缺失文档测试",
+      summary: "支付网关限流配置指南",
+    });
+    await unlink(missingPath);
+    await store.checkDocumentsHealth(kb.id);
+    assert.equal(store.getDocument(missDoc.id).status, "missing");
+
+    const res = await searchKnowledgeBases(store, {
+      query: "支付网关限流配置指南",
+      kbIds: [kb.id],
+      useRerank: true,
+      topK: 5,
+      minScore: 0,
+    });
+    assert.equal(res.hits.length, 2);
+    for (const h of res.hits) {
+      assert.ok(h.score >= 0 && h.score <= 1, `Normalized score must stay in [0,1], got ${h.score}`);
+    }
+    assert.equal(res.hits[0].title, "高分目标文档");
+    const missHit = res.hits.find((h) => h.docId === missDoc.id);
+    assert.ok(missHit.reasons.includes("file_missing"));
+    assert.ok(missHit.score < res.hits[0].score);
+    assert.match(formatSearchHitsMarkdown(res), /\[FILE MISSING\]/u);
+    store.close();
+  } finally {
+    await mockRerank.close();
+    await env.cleanup();
+  }
+});
+
+test("v1.2.1 MCP Server security & shutdown: scoped kb_feedback/resources isolation, malformed URI 400, /query/kb/<slug> & SSE stop", async () => {
+  const env = await createTempEnv();
+  const roomA = "11111111-2222-4333-8444-555555555555";
+  const roomB = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+  try {
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kbA = await store.createKnowledgeBase({ name: "隔离库A", scope: "shared" });
+    const kbB = await store.createKnowledgeBase({ name: "隔离库B", scope: "shared" });
+    store.setRoomBinding(roomA, kbA.id, { enabled: true });
+
+    const docA = await store.createDocumentIndex({
+      kbId: kbA.id,
+      sourceType: "note",
+      title: "隔离测试文档A",
+      summary: "仅属于库A的私有内容 alpha-secret-token",
+    });
+    const docB = await store.createDocumentIndex({
+      kbId: kbB.id,
+      sourceType: "note",
+      title: "隔离测试文档B",
+      summary: "仅属于库B的私有内容 alpha-secret-token",
+    });
+
+    const mcp = new McpKnowledgeServer({ store });
+    await mcp.start({ port: 0 });
+    const baseUrl = `http://127.0.0.1:${mcp.getStatus().port}`;
+
+    try {
+      // 1. Malformed percent encoding returns 400 (not 500 URIError)
+      const badRes = await fetch(`${baseUrl}/mcp/kb/%E0%A4%A`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      assert.equal(badRes.status, 400);
+
+      // 2. Scoped /mcp/room/roomA blocks kb_feedback on docB (outside roomA)
+      const fbBlocked = await fetch(`${baseUrl}/mcp/room/${roomA}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "kb_feedback", arguments: { docId: docB.id, outcome: "stale", comment: "tamper" } },
+        }),
+      }).then((r) => r.json());
+      assert.equal(fbBlocked.result.isError, true);
+
+      // 3. Scoped /mcp/kb/<kbA.slug> blocks resources/read for kbB index and room catalog
+      const resBlockedKb = await fetch(`${baseUrl}/mcp/kb/${kbA.slug}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "resources/read",
+          params: { uri: `external-brain://kb/${kbB.slug}/index` },
+        }),
+      }).then((r) => r.json());
+      assert.ok(resBlockedKb.error);
+
+      const resBlockedRoom = await fetch(`${baseUrl}/mcp/room/${roomA}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "resources/read",
+          params: { uri: `external-brain://room/${roomB}/catalog` },
+        }),
+      }).then((r) => r.json());
+      assert.ok(resBlockedRoom.error);
+
+      // 4. POST /query/kb/<kbA.slug> strictly returns only kbA hits
+      const qRes = await fetch(`${baseUrl}/query/kb/${kbA.slug}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "alpha-secret-token", topK: 5 }),
+      }).then((r) => r.json());
+      assert.ok(Array.isArray(qRes.hits));
+      assert.equal(qRes.hits.length, 1);
+      assert.equal(qRes.hits[0].docId, docA.id);
+
+      // 5. Open live SSE stream on /sse/kb/<slug> then stop() -> closes cleanly without hanging
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${baseUrl}/sse/kb/${kbA.slug}`, {
+        headers: { accept: "text/event-stream" },
+        signal: sseController.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      const t0 = Date.now();
+      await mcp.stop();
+      sseController.abort();
+      assert.ok(Date.now() - t0 < 2000, "mcp.stop() should terminate active SSE connections promptly");
+    } finally {
+      await mcp.stop();
+    }
+    store.close();
+  } finally {
+    await env.cleanup();
+  }
 });

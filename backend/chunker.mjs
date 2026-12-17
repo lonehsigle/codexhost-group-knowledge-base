@@ -7,7 +7,7 @@
  *   enables vector indexing for a text document (inspired by MaxKB's paragraph splitting).
  */
 
-const TEXT_EXTENSIONS = new Set([
+export const TEXT_EXTENSIONS = new Set([
   ".md",
   ".markdown",
   ".mdx",
@@ -33,9 +33,27 @@ const TEXT_EXTENSIONS = new Set([
   ".go",
   ".rs",
   ".java",
-  ".sql",
+  ".kt",
+  ".swift",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
   ".sh",
+  ".bash",
+  ".zsh",
+  ".sql",
   ".css",
+  ".scss",
+  ".vue",
+  ".svelte",
+  ".proto",
+  ".graphql",
+  ".tf",
 ]);
 
 export function isPlainTextExtension(ext) {

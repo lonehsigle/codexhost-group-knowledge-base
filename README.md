@@ -9,7 +9,9 @@
 - 借鉴 [OpenViking](https://github.com/volcengine/OpenViking) 与 [Basic Memory](https://github.com/basicmachines-co/basic-memory)：分层外脑按需展开（L0 摘要 → L1 大纲目录 → L2 原文行段）、**`[[wikilinks]]` 双向知识图谱**（正向引用 / 反向链接 / 相关文档）与**修订历史无损回滚**；
 - 借鉴 [mcp-memory-service](https://github.com/doobidoo/mcp-memory-service)：**知识缺口雷达（Search Gaps）自动闭环**、写入防重保护与无密钥便携 JSON 备份。
 
-## 核心特性（v1.2.0）
+## 核心特性（v1.2.1）
+
+> **v1.2.1 稳定性、安全加固与体验打磨**：修复中文长路径 POSIX PAX `x`/`g` `.tar.gz` 字节偏移截断与伪造 `uncompSize` Zip Bomb 防护；消除批量导入 `O(N²)` 索引镜像重写与列表查询 N+1；补全 18 种代码后缀全文直读与分段对齐；强化 MCP Scoped 端点（`kb_feedback` / `resources/read`）硬隔离、畸形 URI `400` 容错、`/query/kb/<slug>` 与 SSE 优雅关停；群记忆联查按项目路径精准隔离、导航卡自动清洗标记并按 4 KiB 剩余预算自适应压缩；修复 Rerank 原始 logit 归一化、缺失文件检索降权，以及前端草稿防丢、手动 Room ID 勾选保活、暗黑模式对比度与移动端布局适配。
 
 - **文件夹目录与压缩包开箱即用（新增）**
   - **本机文件夹零复制挂载 & 增量同步**：输入本地目录路径即可递归扫描建索引（不复制原文件），自动跳过 `.DS_Store`、`__MACOSX`、`.git`、依赖目录及符号链接；随时点击 **「增量同步」** 即可自动为新增文件建卡、刷新变更文件大纲（完整保留人工撰写的备注与关联问题）并将已删文件标为 `missing`；
@@ -91,8 +93,8 @@
 需要 Node.js 22.5+（内置 `node:sqlite`），无第三方依赖：
 
 ```bash
-npm test        # 运行零配置索引、文件夹/压缩包、群记忆三层脑联动、BM25+向量/重排、MCP 9 工具全套 13 项测试
-npm run pack    # 校验版本与静态安全扫描，打包 dist/group-knowledge-base-v1.2.0.zip
+npm test        # 运行零配置索引、文件夹/压缩包、群记忆三层脑联动、BM25+向量/重排、MCP 隔离与回归全套 17 项测试
+npm run pack    # 校验版本、市场体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.2.1.zip
 npm run preview # 启动本地交互预览（内置模拟 group-memory 数据库、示例文件夹与群共享记忆接口）
 ```
 

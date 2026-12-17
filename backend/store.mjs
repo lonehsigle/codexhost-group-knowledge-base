@@ -382,6 +382,7 @@ export class KnowledgeBaseStore {
     await mkdir(this.indexesDir, { recursive: true });
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.#migrate();
     this.#ensureDefaultKb();
@@ -595,6 +596,7 @@ export class KnowledgeBaseStore {
     this.#ensureColumn("documents", "last_feedback_note", "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn("documents", "folder_source_id", "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn("documents", "rel_path", "TEXT NOT NULL DEFAULT ''");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_documents_folder_source ON documents(kb_id, folder_source_id);");
   }
 
   #ensureColumn(table, column, definition) {
@@ -869,6 +871,7 @@ export class KnowledgeBaseStore {
         }
       }
     }
+    await rm(path.join(this.vaultDir, existing.slug), { recursive: true, force: true }).catch(() => {});
     await rm(path.join(this.indexesDir, existing.slug), { recursive: true, force: true }).catch(() => {});
     return { deleted: existing };
   }
@@ -1002,6 +1005,32 @@ export class KnowledgeBaseStore {
 
   // -------------------- Documents (Index Cards) --------------------
 
+  #generateUniqueShortId(uuid) {
+    const checkStmt = this.db.prepare("SELECT 1 FROM documents WHERE lower(short_id) = lower(?) LIMIT 1");
+    let candidate = `doc-${String(uuid || randomUUID()).slice(0, 6)}`;
+    if (!checkStmt.get(candidate)) return candidate;
+    for (let i = 0; i < 16; i += 1) {
+      candidate = `doc-${randomBytes(3).toString("hex")}`;
+      if (!checkStmt.get(candidate)) return candidate;
+    }
+    return `doc-${randomBytes(4).toString("hex")}`;
+  }
+
+  #assertKbCapacity(kbId, neededCount) {
+    const needed = Math.max(0, Number(neededCount) || 0);
+    if (needed === 0) return;
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM documents WHERE kb_id = ?")
+      .get(kbId);
+    const current = Number(countRow?.cnt ?? 0);
+    if (current + needed > MAX_DOCS_PER_KB) {
+      const remaining = Math.max(0, MAX_DOCS_PER_KB - current);
+      throw new Error(
+        `Knowledge base limit (${MAX_DOCS_PER_KB} entries) exceeded: importing ${needed} entries with only ${remaining} slots remaining`,
+      );
+    }
+  }
+
   #loadDocProblems(docId) {
     return this.db
       .prepare("SELECT id, doc_id, kb_id, question, created_at FROM doc_problems WHERE doc_id = ? ORDER BY created_at ASC")
@@ -1015,7 +1044,7 @@ export class KnowledgeBaseStore {
       }));
   }
 
-  #mapDocRow(row, { includeSegments = false } = {}) {
+  #mapDocRow(row, { includeSegments = false, preloaded = null } = {}) {
     if (!row) return null;
     let outline = [];
     let tags = [];
@@ -1035,14 +1064,23 @@ export class KnowledgeBaseStore {
     } catch {
       links = [];
     }
-    const problems = this.#loadDocProblems(row.id);
-    const segStats = this.db
-      .prepare(
-        `SELECT COUNT(*) AS seg_count,
-                (SELECT COUNT(DISTINCT se.segment_id) FROM segment_embeddings se WHERE se.doc_id = ?) AS emb_count
-         FROM segments WHERE doc_id = ?`,
-      )
-      .get(row.id, row.id);
+    const problems = preloaded ? preloaded.problems : this.#loadDocProblems(row.id);
+    let segCount = 0;
+    let embCount = 0;
+    if (preloaded) {
+      segCount = preloaded.segCount;
+      embCount = preloaded.embCount;
+    } else {
+      const segStats = this.db
+        .prepare(
+          `SELECT COUNT(*) AS seg_count,
+                  (SELECT COUNT(DISTINCT se.segment_id) FROM segment_embeddings se WHERE se.doc_id = ?) AS emb_count
+           FROM segments WHERE doc_id = ?`,
+        )
+        .get(row.id, row.id);
+      segCount = Number(segStats?.seg_count || 0);
+      embCount = Number(segStats?.emb_count || 0);
+    }
 
     const doc = {
       id: row.id,
@@ -1073,8 +1111,8 @@ export class KnowledgeBaseStore {
       lastFeedbackNote: row.last_feedback_note || "",
       folderSourceId: row.folder_source_id || "",
       relPath: row.rel_path || "",
-      segmentCount: Number(segStats?.seg_count || 0),
-      embeddedSegmentCount: Number(segStats?.emb_count || 0),
+      segmentCount: segCount,
+      embeddedSegmentCount: embCount,
       createdBy: row.created_by || "human",
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1084,6 +1122,76 @@ export class KnowledgeBaseStore {
       doc.segments = this.listSegments(row.id);
     }
     return doc;
+  }
+
+  #mapDocRowsBatch(rows) {
+    if (!rows || !rows.length) return [];
+    const problemsByDoc = new Map();
+    const segCountByDoc = new Map();
+    const embCountByDoc = new Map();
+    const batchSize = 400;
+
+    for (let i = 0; i < rows.length; i += batchSize) {
+      const ids = rows.slice(i, i + batchSize).map((r) => r.id);
+      const placeholders = ids.map(() => "?").join(", ");
+
+      const probRows = this.db
+        .prepare(
+          `SELECT id, doc_id, kb_id, question, created_at
+           FROM doc_problems
+           WHERE doc_id IN (${placeholders})
+           ORDER BY created_at ASC`,
+        )
+        .all(...ids);
+      for (const pr of probRows) {
+        let list = problemsByDoc.get(pr.doc_id);
+        if (!list) {
+          list = [];
+          problemsByDoc.set(pr.doc_id, list);
+        }
+        list.push({
+          id: pr.id,
+          docId: pr.doc_id,
+          kbId: pr.kb_id,
+          question: pr.question,
+          createdAt: pr.created_at,
+        });
+      }
+
+      const segRows = this.db
+        .prepare(
+          `SELECT doc_id, COUNT(*) AS seg_count
+           FROM segments
+           WHERE doc_id IN (${placeholders})
+           GROUP BY doc_id`,
+        )
+        .all(...ids);
+      for (const sr of segRows) {
+        segCountByDoc.set(sr.doc_id, Number(sr.seg_count || 0));
+      }
+
+      const embRows = this.db
+        .prepare(
+          `SELECT doc_id, COUNT(DISTINCT segment_id) AS emb_count
+           FROM segment_embeddings
+           WHERE doc_id IN (${placeholders})
+           GROUP BY doc_id`,
+        )
+        .all(...ids);
+      for (const er of embRows) {
+        embCountByDoc.set(er.doc_id, Number(er.emb_count || 0));
+      }
+    }
+
+    return rows.map((r) =>
+      this.#mapDocRow(r, {
+        preloaded: {
+          problems: problemsByDoc.get(r.id) || [],
+          segCount: segCountByDoc.get(r.id) || 0,
+          embCount: embCountByDoc.get(r.id) || 0,
+        },
+      }),
+    );
   }
 
   listDocuments(kbIdOrSlug, { query = "", tag = "", ext = "", status = "", includeDisabled = true } = {}) {
@@ -1113,7 +1221,7 @@ export class KnowledgeBaseStore {
     }
     const sql = `SELECT * FROM documents ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC`;
     const rows = this.db.prepare(sql).all(...args);
-    let docs = rows.map((r) => this.#mapDocRow(r));
+    let docs = this.#mapDocRowsBatch(rows);
     if (tag) {
       const targetTag = String(tag).trim().toLowerCase();
       docs = docs.filter((d) => d.tags.some((t) => t.toLowerCase() === targetTag));
@@ -1482,7 +1590,7 @@ export class KnowledgeBaseStore {
     const relPath = String(input.relPath ?? "").trim().slice(0, 400);
 
     const id = randomUUID();
-    const shortId = `doc-${id.slice(0, 6)}`;
+    const shortId = this.#generateUniqueShortId(id);
     const now = new Date().toISOString();
 
     this.db.exec("BEGIN IMMEDIATE");
@@ -1538,7 +1646,7 @@ export class KnowledgeBaseStore {
       throw err;
     }
 
-    await this.syncDocIndexMirror(id);
+    await this.syncDocIndexMirror(id, { skipCatalogMirror: input.skipCatalogMirror === true });
     return this.getDocument(id, { includeSegments: true });
   }
 
@@ -1654,11 +1762,11 @@ export class KnowledgeBaseStore {
       throw err;
     }
 
-    await this.syncDocIndexMirror(existing.id);
+    await this.syncDocIndexMirror(existing.id, { skipCatalogMirror: patch.skipCatalogMirror === true });
     return this.getDocument(existing.id, { includeSegments: true });
   }
 
-  async deleteDocumentIndex(docSelector) {
+  async deleteDocumentIndex(docSelector, { skipCatalogMirror = false } = {}) {
     const existing = this.getDocument(docSelector);
     if (!existing) throw new Error("Document index not found");
     const kb = this.getKnowledgeBase(existing.kbId);
@@ -1668,6 +1776,7 @@ export class KnowledgeBaseStore {
     try {
       this.db.prepare("DELETE FROM docs_fts WHERE doc_id = ?").run(existing.id);
       this.db.prepare("DELETE FROM segments_fts WHERE doc_id = ?").run(existing.id);
+      this.db.prepare("UPDATE folder_sources SET moc_doc_id = '' WHERE moc_doc_id = ?").run(existing.id);
       this.db.prepare("DELETE FROM documents WHERE id = ?").run(existing.id);
       this.db
         .prepare("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?")
@@ -1687,7 +1796,9 @@ export class KnowledgeBaseStore {
     if (kb && this.mirrorIndexMarkdown) {
       const cardPath = path.join(this.indexesDir, kb.slug, `${existing.shortId}.index.md`);
       await unlink(cardPath).catch(() => {});
-      await this.syncKbIndexMirror(kb.id).catch(() => {});
+      if (!skipCatalogMirror) {
+        await this.syncKbIndexMirror(kb.id).catch(() => {});
+      }
     }
     return { deleted: existing };
   }
@@ -2113,8 +2224,12 @@ export class KnowledgeBaseStore {
         enabled: item.enabled !== false,
         createdBy: "import",
         autoExtractOutline: false,
+        skipCatalogMirror: true,
       });
       imported.push({ docId: created.id, shortId: created.shortId, title: created.title });
+    }
+    if (imported.length > 0) {
+      await this.syncKbIndexMirror(targetKb.id).catch(() => {});
     }
     return {
       kbId: targetKb.id,
@@ -2331,7 +2446,7 @@ export class KnowledgeBaseStore {
 
   // -------------------- Index Markdown Mirrors --------------------
 
-  async syncDocIndexMirror(docId) {
+  async syncDocIndexMirror(docId, { skipCatalogMirror = false } = {}) {
     if (!this.mirrorIndexMarkdown) return null;
     const doc = this.getDocument(docId);
     if (!doc) return null;
@@ -2340,7 +2455,9 @@ export class KnowledgeBaseStore {
     const kbDir = path.join(this.indexesDir, kb.slug);
     const cardPath = path.join(kbDir, `${doc.shortId}.index.md`);
     await atomicWriteText(cardPath, renderDocIndexMarkdown(kb, doc));
-    await this.syncKbIndexMirror(kb.id);
+    if (!skipCatalogMirror) {
+      await this.syncKbIndexMirror(kb.id);
+    }
     return cardPath;
   }
 
@@ -2584,15 +2701,17 @@ export class KnowledgeBaseStore {
         "SELECT COUNT(*) AS cnt FROM documents WHERE folder_source_id = ? AND id != ?",
       )
       .get(row.id, row.moc_doc_id || "");
-    const mocDoc = row.moc_doc_id ? this.getDocument(row.moc_doc_id) : null;
+    const mocShortRow = row.moc_doc_id
+      ? this.db.prepare("SELECT short_id FROM documents WHERE id = ? LIMIT 1").get(row.moc_doc_id)
+      : null;
     return {
       id: row.id,
       kbId: row.kb_id,
       kind: row.kind || "local_dir",
       name: row.name,
       rootPath: row.root_path,
-      mocDocId: row.moc_doc_id || "",
-      mocShortId: mocDoc?.shortId || "",
+      mocDocId: mocShortRow ? row.moc_doc_id : "",
+      mocShortId: mocShortRow?.short_id || "",
       includeCode: row.include_code === 1,
       autoMoc: row.auto_moc === 1,
       tags,
@@ -2639,7 +2758,7 @@ export class KnowledgeBaseStore {
       : this.db
           .prepare("SELECT * FROM documents WHERE folder_source_id = ? ORDER BY rel_path ASC, title ASC")
           .all(src.id);
-    return rows.map((r) => this.#mapDocRow(r));
+    return this.#mapDocRowsBatch(rows);
   }
 
   async deleteFolderSource(sourceId, { deleteDocs = false } = {}) {
@@ -2649,8 +2768,11 @@ export class KnowledgeBaseStore {
     if (deleteDocs) {
       const docs = this.listDocumentsByFolderSource(src.id, { excludeMoc: false });
       for (const d of docs) {
-        await this.deleteDocumentIndex(d.id).catch(() => {});
+        await this.deleteDocumentIndex(d.id, { skipCatalogMirror: true }).catch(() => {});
         removedDocCount += 1;
+      }
+      if (removedDocCount > 0) {
+        await this.syncKbIndexMirror(src.kbId).catch(() => {});
       }
       if (src.kind !== "local_dir" && src.rootPath && src.rootPath.startsWith(this.vaultDir + path.sep)) {
         await rm(src.rootPath, { recursive: true, force: true }).catch(() => {});
@@ -2705,6 +2827,7 @@ export class KnowledgeBaseStore {
         filePath: mocPayload.filePath,
         actor,
         revisionNote: `Synced folder MOC (${childDocs.length} files)`,
+        skipCatalogMirror: true,
       });
       return updated.id;
     }
@@ -2715,6 +2838,7 @@ export class KnowledgeBaseStore {
       relPath: "",
       createdBy: actor,
       autoExtractOutline: false,
+      skipCatalogMirror: true,
     });
     this.db
       .prepare("UPDATE folder_sources SET moc_doc_id = ?, updated_at = ? WHERE id = ?")
@@ -2810,6 +2934,13 @@ export class KnowledgeBaseStore {
     );
     const effectiveTags = normTags.length ? normTags : JSON.parse(existingRow?.tags_json || "[]");
 
+    // Pre-flight capacity check to avoid partial bulk imports hitting MAX_DOCS_PER_KB mid-loop
+    const newFilesCount = targetFiles.filter(
+      (f) => !byRel.has(f.relPath) && !byAbsPath.has(f.filePath),
+    ).length;
+    const needsNewMoc = autoMoc && !existingRow?.moc_doc_id ? 1 : 0;
+    this.#assertKbCapacity(kb.id, newFilesCount + needsNewMoc);
+
     let createdCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
@@ -2823,18 +2954,26 @@ export class KnowledgeBaseStore {
       if (existingDoc) {
         const mtimeChanged = Math.abs((existingDoc.fileMtimeMs || 0) - f.mtimeMs) > 2000;
         const sizeChanged = (existingDoc.fileSize || 0) !== f.size;
+        const contentChanged = mtimeChanged || sizeChanged;
         const needsLink = existingDoc.folderSourceId !== sourceId || existingDoc.relPath !== f.relPath;
         if (needsLink) {
           this.db
             .prepare("UPDATE documents SET folder_source_id = ?, rel_path = ? WHERE id = ?")
             .run(sourceId, f.relPath, existingDoc.id);
         }
-        if (mtimeChanged || sizeChanged || existingDoc.status === "missing" || existingDoc.status === "stale") {
+        if (contentChanged || existingDoc.status === "missing" || existingDoc.status === "stale") {
+          const nextStatus =
+            contentChanged && existingDoc.embeddedSegmentCount > 0
+              ? "stale"
+              : existingDoc.embeddedSegmentCount > 0
+                ? "embedded"
+                : "index_only";
           const patch = {
             refreshFileStat: true,
-            status: existingDoc.embeddedSegmentCount > 0 ? "embedded" : "index_only",
+            status: nextStatus,
             actor,
             revisionNote: `Folder sync refreshed ${f.relPath}`,
+            skipCatalogMirror: true,
           };
           if (isPlainTextExtension(f.ext) && f.size <= MAX_TEXT_READ_BYTES) {
             try {
@@ -2846,6 +2985,14 @@ export class KnowledgeBaseStore {
             }
           }
           await this.updateDocumentIndex(existingDoc.id, patch);
+          if (
+            contentChanged &&
+            existingDoc.parseMode === "parsed_chunks" &&
+            isPlainTextExtension(f.ext) &&
+            f.size <= MAX_TEXT_READ_BYTES
+          ) {
+            await this.buildTextChunksForDocument(existingDoc.id).catch(() => {});
+          }
           updatedCount += 1;
         } else {
           skippedCount += 1;
@@ -2868,6 +3015,7 @@ export class KnowledgeBaseStore {
         relPath: f.relPath,
         createdBy: actor,
         autoExtractOutline: true,
+        skipCatalogMirror: true,
       });
       createdDocIds.push(doc.id);
       createdCount += 1;
@@ -2882,6 +3030,7 @@ export class KnowledgeBaseStore {
             status: "missing",
             saveRevision: false,
             actor,
+            skipCatalogMirror: true,
           });
           missingCount += 1;
         }
@@ -2898,6 +3047,9 @@ export class KnowledgeBaseStore {
 
     const freshSource = this.getFolderSource(sourceId);
     const mocDocId = await this.#upsertFolderMocCard({ source: freshSource, kbId: kb.id, actor });
+    if (createdCount > 0 || updatedCount > 0 || missingCount > 0 || mocDocId) {
+      await this.syncKbIndexMirror(kb.id).catch(() => {});
+    }
     const finalSource = this.getFolderSource(sourceId);
     const pdfPaths = targetFiles.filter((f) => f.ext === ".pdf").map((f) => f.filePath);
 
@@ -3043,6 +3195,7 @@ export class KnowledgeBaseStore {
         relPath: f.relPath,
         createdBy: actor,
         autoExtractOutline: false,
+        skipCatalogMirror: true,
       });
       createdDocIds.push(doc.id);
       if (f.ext === ".pdf") pdfPaths.push(f.filePath);
@@ -3055,6 +3208,7 @@ export class KnowledgeBaseStore {
 
     const freshSource = this.getFolderSource(sourceId);
     const mocDocId = await this.#upsertFolderMocCard({ source: freshSource, kbId: kb.id, actor });
+    await this.syncKbIndexMirror(kb.id).catch(() => {});
     return {
       source: this.getFolderSource(sourceId),
       mocDocId,
@@ -3103,6 +3257,7 @@ export class KnowledgeBaseStore {
     if (!chosen.length) {
       throw new Error("No supported files found in archive");
     }
+    this.#assertKbCapacity(kb.id, chosen.length + (autoMoc ? 1 : 0));
 
     const baseLabel = fileName.replace(/\.(?:tar\.gz|tgz|zip|tar)$/iu, "").trim();
     const sourceName =
@@ -3182,6 +3337,7 @@ export class KnowledgeBaseStore {
     if (!normalized.length) {
       throw new Error("No supported knowledge files found in the selected folder");
     }
+    this.#assertKbCapacity(kb.id, normalized.length + (autoMoc ? 1 : 0));
 
     // Strip wrapping root folder if all files share one
     let detectedRoot = "";

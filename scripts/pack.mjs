@@ -87,15 +87,42 @@ execFileSync("zip", ["-rq", zipPath, ".", "-x", "*.DS_Store"], {
   stdio: "inherit",
 });
 
+const MAX_ZIP_BYTES = 64 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 128 * 1024;
+const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
+const MAX_STYLE_BYTES = 256 * 1024;
+const MAX_ICON_BYTES = 128 * 1024;
+const MAX_SCREENSHOT_BYTES = 512 * 1024;
+
+const manifestSize = statSync(path.join(pkgDir, "manifest.json")).size;
+if (manifestSize > MAX_MANIFEST_BYTES) {
+  throw new Error(`manifest.json exceeds 128 KiB limit: ${manifestSize} bytes`);
+}
+for (const scriptPath of [manifest.web?.entry, manifest.page?.entry, manifest.backend?.entry].filter(Boolean)) {
+  const sz = statSync(path.join(pkgDir, scriptPath)).size;
+  if (sz > MAX_SCRIPT_BYTES) {
+    throw new Error(`Script ${scriptPath} exceeds 2 MiB limit: ${sz} bytes`);
+  }
+}
+for (const stylePath of [manifest.web?.style, manifest.page?.style].filter(Boolean)) {
+  const sz = statSync(path.join(pkgDir, stylePath)).size;
+  if (sz > MAX_STYLE_BYTES) {
+    throw new Error(`Style ${stylePath} exceeds 256 KiB limit: ${sz} bytes`);
+  }
+}
+
 const zipSize = statSync(zipPath).size;
+if (zipSize > MAX_ZIP_BYTES) {
+  throw new Error(`Zip exceeds 64 MiB limit: ${zipSize} bytes`);
+}
 const iconSize = statSync(path.join(pkgDir, manifest.icon)).size;
-if (iconSize > 128 * 1024) {
+if (iconSize > MAX_ICON_BYTES) {
   throw new Error(`Icon exceeds 128 KiB limit: ${iconSize} bytes`);
 }
 for (const shot of manifest.screenshots ?? []) {
   const shotSize = statSync(path.join(pkgDir, shot)).size;
-  if (shotSize > 512 * 1024) {
+  if (shotSize > MAX_SCREENSHOT_BYTES) {
     throw new Error(`Screenshot ${shot} exceeds 512 KiB limit: ${shotSize} bytes`);
   }
 }
-console.log(`Packed ${zipPath} (${zipSize} bytes, icon ${iconSize} bytes, static scan OK)`);
+console.log(`Packed ${zipPath} (${zipSize} bytes, icon ${iconSize} bytes, static scan & size limits OK)`);

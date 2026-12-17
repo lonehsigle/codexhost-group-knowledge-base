@@ -1,13 +1,13 @@
 import { watch } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { TEXT_EXTENSIONS } from "./chunker.mjs";
 import { MCP_TOOL_DEFINITIONS, McpKnowledgeServer } from "./mcp-server.mjs";
 import {
-  buildKbNavigationCardBody,
+  buildAdaptiveKbNavCard,
   formatDocAsGroupMemoryLine,
   GroupMemoryBridge,
   MEMORY_KIND_LABELS,
-  projectKbNavCard,
 } from "./group-memory-bridge.mjs";
 import { MODEL_PROVIDER_PRESETS, testModelProfile } from "./models.mjs";
 import {
@@ -277,6 +277,20 @@ export async function activate(ctx) {
         : [],
     }));
 
+    // Build roomBindingsByRoom map so manual (unlisted) Room IDs reflect exact mounted KBs in UI
+    const allBindings = store.listRoomBindings();
+    const roomIdsWithBindings = new Set([
+      ...rooms.map((r) => r.roomId),
+      ...allBindings.map((b) => b.roomId),
+    ]);
+    const roomBindingsByRoom = {};
+    for (const rid of roomIdsWithBindings) {
+      const mounted = store.getEffectiveKnowledgeBasesForRoom(rid);
+      roomBindingsByRoom[rid] = {
+        mountedKbIds: mounted.map((k) => k.id),
+      };
+    }
+
     return toJsonSafe({
       mode: defaultEmbedding ? "hybrid" : "index_only",
       defaultEmbedding,
@@ -284,6 +298,8 @@ export async function activate(ctx) {
       kbs,
       folderSources,
       rooms,
+      roomBindingsByRoom,
+      textExtensions: [...TEXT_EXTENSIONS],
       models,
       modelPresets: MODEL_PROVIDER_PRESETS,
       assist: assistInfo,
@@ -381,6 +397,17 @@ export async function activate(ctx) {
         dedupe: p.dedupe !== false,
       }),
     );
+  });
+
+  registerHandler("room.bindings", async (params) => {
+    const rid = String(params?.roomId || "").trim().toLowerCase();
+    const mounted = store.getEffectiveKnowledgeBasesForRoom(rid);
+    return toJsonSafe({
+      roomId: rid,
+      mountedKbIds: mounted.map((k) => k.id),
+      mounted,
+      explicitBindings: rid ? store.listRoomBindings(rid) : [],
+    });
   });
 
   // Room Mounting
@@ -620,10 +647,16 @@ export async function activate(ctx) {
     if (!kbIds.length && p.roomId) {
       kbIds = store.getEffectiveKnowledgeBasesForRoom(p.roomId).map((k) => k.id);
     }
+    let roomProjectPath = "";
+    if (p.roomId) {
+      const room = await getGroupRoom(hostDataDir, p.roomId).catch(() => null);
+      roomProjectPath = room?.defaultCwd || "";
+    }
     const result = await searchKnowledgeBases(store, {
       query: p.query || "",
       kbIds,
       roomId: p.roomId || "",
+      roomProjectPath,
       mode: p.mode || "auto",
       topK: p.topK || 6,
       minScore: p.minScore ?? 0.05,
@@ -901,18 +934,14 @@ export async function activate(ctx) {
       );
     });
     const openGapCount = store.listSearchGaps({ status: "open", roomId, limit: 50 }).length;
-    const sectionBody = buildKbNavigationCardBody({
+    const projection = buildAdaptiveKbNavCard({
       roomId,
+      currentContent: String(p.currentContent ?? ""),
       mountedKbs,
       topDocs: docs.slice(0, 6),
       openGapCount,
       locale: p.locale || "zh-CN",
       maxBytes: Number(p.maxBytes) || 900,
-    });
-    const projection = projectKbNavCard({
-      roomId,
-      currentContent: String(p.currentContent ?? ""),
-      sectionBody,
       limit: Number(p.limit) || 4096,
       remove: p.remove === true,
     });
@@ -920,7 +949,6 @@ export async function activate(ctx) {
       roomId,
       mountedKbCount: mountedKbs.length,
       docCount: docs.length,
-      sectionBody,
       ...projection,
     });
   });

@@ -22,6 +22,177 @@ const MEMORY_KIND_ZH = {
   state: "状态",
 };
 
+const CLIENT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const CLIENT_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const CLIENT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+const CLIENT_MAX_BUNDLE_FILE_BYTES = 32 * 1024 * 1024;
+
+const CLIENT_IGNORED_DIRS = new Set([
+  ".git",
+  ".svn",
+  ".hg",
+  ".idea",
+  ".vscode",
+  `${"node"}_modules`,
+  "__macosx",
+  "__pycache__",
+  ".pytest_cache",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  ".cache",
+  "target",
+  "coverage",
+  ".turbo",
+]);
+
+const CLIENT_DOC_EXTS = new Set([
+  ".pdf",
+  ".md",
+  ".markdown",
+  ".mdx",
+  ".txt",
+  ".rst",
+  ".adoc",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".csv",
+  ".tsv",
+  ".html",
+  ".htm",
+  ".xml",
+  ".docx",
+  ".pptx",
+  ".xlsx",
+  ".epub",
+  ".rtf",
+]);
+
+const CLIENT_CODE_EXTS = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".swift",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".sql",
+  ".css",
+  ".scss",
+  ".vue",
+  ".svelte",
+  ".proto",
+  ".graphql",
+  ".tf",
+]);
+
+const DEFAULT_PLAIN_TEXT_EXTS = new Set([
+  ".md",
+  ".markdown",
+  ".mdx",
+  ".txt",
+  ".rst",
+  ".adoc",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".csv",
+  ".tsv",
+  ".html",
+  ".htm",
+  ".xml",
+  ".sql",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".swift",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".css",
+  ".scss",
+  ".vue",
+  ".svelte",
+  ".proto",
+  ".graphql",
+  ".tf",
+  ".ini",
+  ".conf",
+  ".log",
+]);
+
+function isPlainTextExt(ext, overview) {
+  const norm = String(ext || "").toLowerCase();
+  if (!norm) return false;
+  if (Array.isArray(overview?.textExtensions) && overview.textExtensions.length > 0) {
+    return overview.textExtensions.includes(norm);
+  }
+  return DEFAULT_PLAIN_TEXT_EXTS.has(norm);
+}
+
+function isSupportedClientExt(ext, includeCode) {
+  const norm = String(ext || "").toLowerCase();
+  if (!norm) return false;
+  if (CLIENT_DOC_EXTS.has(norm)) return true;
+  if (includeCode && CLIENT_CODE_EXTS.has(norm)) return true;
+  return false;
+}
+
+function hasIgnoredPathSegment(relPath) {
+  const parts = String(relPath || "")
+    .replace(/\\/gu, "/")
+    .split("/")
+    .filter(Boolean);
+  if (parts.length === 0) return true;
+  const fileName = parts[parts.length - 1];
+  if (!fileName || fileName.startsWith(".")) return true;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const seg = parts[i];
+    if (seg.startsWith(".") || CLIENT_IGNORED_DIRS.has(seg.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isArchiveFilename(name) {
   return /\.(?:zip|tar\.gz|tgz|tar)$/iu.test(String(name || ""));
 }
@@ -70,7 +241,8 @@ async function traverseEntry(entry, prefix, acc) {
       acc.push({ file, relPath });
     }
   } else if (entry.isDirectory) {
-    if (entry.name.startsWith(".") || entry.name === "__MACOSX") return;
+    const lowerDir = String(entry.name || "").toLowerCase();
+    if (entry.name.startsWith(".") || CLIENT_IGNORED_DIRS.has(lowerDir)) return;
     const reader = entry.createReader();
     const children = await readAllDirectoryEntries(reader);
     const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -175,6 +347,7 @@ export async function mount(root, api) {
     docs: [],
     docQuery: "",
     docExtFilter: "",
+    docStatusFilter: "", // "" | moc | attention | chunked | embedded
     selectedRoomId: "",
     manualRoomId: "",
     roomSnippetTab: "codex",
@@ -192,6 +365,7 @@ export async function mount(root, api) {
 
     // Doc Detail Drawer
     detailDoc: null,
+    detailEditDraft: null,
     detailIndexMd: "",
     detailIndexPath: "",
     detailRevisions: [],
@@ -214,6 +388,7 @@ export async function mount(root, api) {
       archiveBase64: "",
       bundleFolderName: "",
       bundleRawFiles: [], // [{ file, relPath }]
+      bundleSourceItems: [], // original unfiltered items for live includeCode re-filter
       preview: null,
       busy: false,
       lastResult: null,
@@ -339,7 +514,7 @@ export async function mount(root, api) {
       if (!state.quickDraft.kbId && state.selectedKbId) {
         state.quickDraft.kbId = state.selectedKbId;
       }
-      if (!state.selectedRoomId && ov.rooms?.length) {
+      if (!state.selectedRoomId && !state.manualRoomId.trim() && ov.rooms?.length) {
         state.selectedRoomId = ov.rooms[0].roomId;
       }
       if (!state.assistHarnessId && ov.assist?.defaultHarnessId) {
@@ -380,6 +555,7 @@ export async function mount(root, api) {
       const res = await invoke("doc.get", { docId });
       if (disposed) return;
       state.detailDoc = res.document;
+      state.detailEditDraft = null;
       state.detailIndexMd = res.indexMarkdown || "";
       state.detailIndexPath = res.indexFilePath || "";
       state.detailRevisions = res.revisions || [];
@@ -390,6 +566,54 @@ export async function mount(root, api) {
     } catch (err) {
       setError(err);
     }
+  }
+
+  function syncQuickDraftFromDom() {
+    const form = root.querySelector("form[data-form='create-doc-quick']");
+    if (!form) return;
+    const getVal = (name, fallback) => {
+      const el = form.elements?.namedItem?.(name);
+      return el && "value" in el ? String(el.value) : fallback;
+    };
+    state.quickDraft = {
+      ...state.quickDraft,
+      kbId: getVal("kbId", state.quickDraft.kbId),
+      sourceType: getVal("sourceType", state.quickDraft.sourceType),
+      filePath: getVal("filePath", state.quickDraft.filePath),
+      title: getVal("title", state.quickDraft.title),
+      summary: getVal("summary", state.quickDraft.summary),
+      outlineText: getVal("outlineText", state.quickDraft.outlineText),
+      problemsText: getVal("problemsText", state.quickDraft.problemsText),
+      tagsText: getVal("tagsText", state.quickDraft.tagsText),
+      notes: getVal("notes", state.quickDraft.notes),
+    };
+  }
+
+  function syncDetailDraftFromDom() {
+    const form = root.querySelector("form[data-form='update-doc']");
+    if (!form || !state.detailDoc) return;
+    const getVal = (name, fallback) => {
+      const el = form.elements?.namedItem?.(name);
+      return el && "value" in el ? String(el.value) : fallback;
+    };
+    const base = state.detailEditDraft || {
+      title: state.detailDoc.title || "",
+      filePath: state.detailDoc.filePath || "",
+      summary: state.detailDoc.summary || "",
+      outlineText: outlineToEditorText(state.detailDoc.outline),
+      problemsText: (state.detailDoc.problems || []).map((p) => p.question).join("\n"),
+      tagsText: (state.detailDoc.tags || []).join(", "),
+      notes: state.detailDoc.notes || "",
+    };
+    state.detailEditDraft = {
+      title: getVal("title", base.title),
+      filePath: getVal("filePath", base.filePath),
+      summary: getVal("summary", base.summary),
+      outlineText: getVal("outlineText", base.outlineText),
+      problemsText: getVal("problemsText", base.problemsText),
+      tagsText: getVal("tagsText", base.tagsText),
+      notes: getVal("notes", base.notes),
+    };
   }
 
   function openImportForGap(gap, mode = "quick") {
@@ -582,6 +806,10 @@ export async function mount(root, api) {
 
   async function previewArchiveFileDraft(file) {
     if (!file) return;
+    if (file.size > CLIENT_MAX_ARCHIVE_BYTES) {
+      setError(`压缩包体积 ${formatBytes(file.size)} 超过上限（64 MiB），请拆分后导入或改用本机目录挂载`);
+      return;
+    }
     state.folderDraft.busy = true;
     state.folderDraft.lastResult = null;
     render();
@@ -596,6 +824,8 @@ export async function mount(root, api) {
       state.folderDraft.sourceMode = "archive";
       state.folderDraft.archiveFileName = file.name;
       state.folderDraft.archiveBase64 = base64Data;
+      state.folderDraft.bundleRawFiles = [];
+      state.folderDraft.bundleSourceItems = [];
       state.folderDraft.name = res.suggestedName || file.name;
       state.folderDraft.preview = {
         kind: "archive",
@@ -621,16 +851,21 @@ export async function mount(root, api) {
     let totalBytes = 0;
     const files = [];
     let ignoredCount = 0;
+    const includeCode = Boolean(state.folderDraft.includeCode);
     for (const item of rawItems || []) {
       const f = item.file;
       const relPath = String(item.relPath || f?.webkitRelativePath || f?.name || "").replace(/\\/gu, "/");
       const base = relPath.split("/").pop() || "";
-      if (!base || base.startsWith(".") || relPath.includes("__MACOSX/")) {
+      if (!base || hasIgnoredPathSegment(relPath)) {
         ignoredCount += 1;
         continue;
       }
       const dotIdx = base.lastIndexOf(".");
       const ext = dotIdx >= 0 ? base.slice(dotIdx).toLowerCase() : "";
+      if (!isSupportedClientExt(ext, includeCode)) {
+        ignoredCount += 1;
+        continue;
+      }
       const size = Number(f?.size || 0);
       totalBytes += size;
       extCounts[ext || "(none)"] = (extCounts[ext || "(none)"] || 0) + 1;
@@ -639,15 +874,18 @@ export async function mount(root, api) {
         fileName: base,
         ext,
         size,
-        isPlainText: [".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html"].includes(ext),
+        isPlainText: isPlainTextExt(ext, state.overview),
         _selected: true,
         _fileObj: f,
       });
     }
     state.folderDraft.sourceMode = "uploaded_bundle";
+    state.folderDraft.archiveBase64 = "";
+    state.folderDraft.archiveFileName = "";
     state.folderDraft.bundleFolderName = folderName || "Uploaded Folder";
+    state.folderDraft.bundleSourceItems = rawItems || [];
     state.folderDraft.bundleRawFiles = files;
-    state.folderDraft.name = folderName || "Uploaded Folder";
+    state.folderDraft.name = state.folderDraft.name || folderName || "Uploaded Folder";
     state.folderDraft.lastResult = null;
     state.folderDraft.preview = {
       kind: "uploaded_bundle",
@@ -658,7 +896,9 @@ export async function mount(root, api) {
       ignoredCount,
       files,
     };
-    showToast(`已读取文件夹「${state.folderDraft.name}」共 ${files.length} 个文件`);
+    showToast(
+      `已读取文件夹「${state.folderDraft.bundleFolderName}」共 ${files.length} 份可导入文件${ignoredCount ? `（跳过 ${ignoredCount} 项）` : ""}`,
+    );
     render();
   }
 
@@ -709,6 +949,19 @@ export async function mount(root, api) {
           autoEmbed,
         });
       } else {
+        let totalBundleBytes = 0;
+        for (const f of selectedFiles) {
+          const sz = Number(f.size || f._fileObj?.size || 0);
+          if (sz > CLIENT_MAX_BUNDLE_FILE_BYTES) {
+            throw new Error(`文件 ${f.relPath}（${formatBytes(sz)}）超过单文件 32 MiB 上限，请取消勾选或改用本机目录挂载`);
+          }
+          totalBundleBytes += sz;
+        }
+        if (totalBundleBytes > CLIENT_MAX_BUNDLE_BYTES) {
+          throw new Error(
+            `已选文件总大小 ${formatBytes(totalBundleBytes)} 超过单次上传上限（64 MiB），请减少勾选或改用本机目录挂载`,
+          );
+        }
         const payloadFiles = [];
         for (const f of selectedFiles) {
           if (!f._fileObj) continue;
@@ -727,6 +980,10 @@ export async function mount(root, api) {
       }
       if (disposed) return;
       d.lastResult = res;
+      d.archiveBase64 = "";
+      d.bundleRawFiles = [];
+      d.bundleSourceItems = [];
+      d.preview = null;
       state.selectedKbId = kbId;
       await refreshOverview();
       showToast(`导入完成：${res.summary || `新增 ${res.createdCount} 条索引`}`);
@@ -1068,20 +1325,59 @@ export async function mount(root, api) {
               `;
             })()}
 
+            ${(() => {
+              const presetExts = [".pdf", ".md", ".txt", ".json", ".yaml", ".ts", ".js", ".py"];
+              const dynamicExts = new Set(presetExts);
+              for (const d of state.docs) {
+                if (d.ext) dynamicExts.add(String(d.ext).toLowerCase());
+              }
+              if (state.docExtFilter) dynamicExts.add(state.docExtFilter);
+              const extOptions = [...dynamicExts].sort();
+              const visibleDocs = state.docs.filter((doc) => {
+                if (!state.docStatusFilter) return true;
+                if (state.docStatusFilter === "moc") return doc.sourceType === "dir_ref";
+                if (state.docStatusFilter === "attention") return doc.status === "missing" || doc.status === "stale";
+                if (state.docStatusFilter === "chunked") return Number(doc.segmentCount || 0) > 1;
+                if (state.docStatusFilter === "embedded") return doc.status === "embedded";
+                return true;
+              });
+              const hasActiveFilter = Boolean(state.docQuery.trim() || state.docExtFilter || state.docStatusFilter);
+              return `
             <div class="ekb-toolbar">
               <input class="ekb-input" data-doc-search placeholder="搜索当前库索引（标题、摘要、路径、关联问题、标签）... 按 / 快速聚焦" value="${escapeHtml(state.docQuery)}" />
+              ${state.docQuery ? `<button type="button" class="ekb-btn ekb-btn-sm" data-action="clear-doc-search" title="清除搜索关键词">✕</button>` : ""}
               <select class="ekb-select" data-doc-ext>
-                <option value="" ${!state.docExtFilter ? "selected" : ""}>全部类型</option>
-                <option value=".pdf" ${state.docExtFilter === ".pdf" ? "selected" : ""}>PDF</option>
-                <option value=".md" ${state.docExtFilter === ".md" ? "selected" : ""}>Markdown</option>
-                <option value=".txt" ${state.docExtFilter === ".txt" ? "selected" : ""}>TXT</option>
+                <option value="" ${!state.docExtFilter ? "selected" : ""}>全部后缀</option>
+                ${extOptions
+                  .map(
+                    (ext) =>
+                      `<option value="${escapeHtml(ext)}" ${state.docExtFilter === ext ? "selected" : ""}>${escapeHtml(ext.replace(/^\./u, "").toUpperCase())}</option>`,
+                  )
+                  .join("")}
+              </select>
+              <select class="ekb-select" data-doc-status-filter>
+                <option value="" ${!state.docStatusFilter ? "selected" : ""}>全部状态</option>
+                <option value="moc" ${state.docStatusFilter === "moc" ? "selected" : ""}>目录图谱 (MOC)</option>
+                <option value="attention" ${state.docStatusFilter === "attention" ? "selected" : ""}>需关注 (缺失/变更)</option>
+                <option value="chunked" ${state.docStatusFilter === "chunked" ? "selected" : ""}>已智能分段</option>
+                <option value="embedded" ${state.docStatusFilter === "embedded" ? "selected" : ""}>已向量化</option>
               </select>
               <button type="button" class="ekb-btn ekb-btn-primary" data-action="open-import-quick">+ 新建索引</button>
             </div>
 
             ${
-              state.docs.length === 0
-                ? `
+              visibleDocs.length === 0
+                ? hasActiveFilter
+                  ? `
+              <div class="ekb-empty">
+                <p style="margin:0 0 10px;font-weight:600;color:var(--ekb-text)">当前筛选条件下暂无匹配的索引卡</p>
+                <p style="margin:0 0 14px;font-size:12.5px">已隐藏不符合搜索词或状态/后缀筛选的条目。</p>
+                <div class="ekb-row" style="justify-content:center">
+                  <button type="button" class="ekb-btn ekb-btn-sm ekb-btn-primary" data-action="reset-doc-filters">清空筛选条件</button>
+                </div>
+              </div>
+            `
+                  : `
               <div class="ekb-empty">
                 <p style="margin:0 0 10px;font-weight:600;color:var(--ekb-text)">当前知识库还没有外脑索引卡</p>
                 <p style="margin:0 0 14px;font-size:12.5px">无需配置向量模型，即可直接导入 PDF / Markdown / 本地目录并以索引形式新建保存；也可以用 CodexHost 会话协助阅读整理。</p>
@@ -1093,7 +1389,7 @@ export async function mount(root, api) {
             `
                 : `
               <div class="ekb-doc-list">
-                ${state.docs
+                ${visibleDocs
                   .map(
                     (doc) => `
                   <article class="ekb-doc-card ${doc.enabled ? "" : "disabled"}">
@@ -1139,6 +1435,8 @@ export async function mount(root, api) {
               </div>
             `
             }
+              `;
+            })()}
           `
           }
         </section>
@@ -1152,10 +1450,13 @@ export async function mount(root, api) {
     const kbs = ov?.kbs || [];
     const selectedRoom = rooms.find((r) => r.roomId === state.selectedRoomId) || null;
     const effectiveRoomId = selectedRoom?.roomId || state.manualRoomId.trim().toLowerCase();
+    const explicitBinding = effectiveRoomId ? ov?.roomBindingsByRoom?.[effectiveRoomId] : null;
     const mountedSet = new Set(
       selectedRoom
         ? selectedRoom.mountedKbIds
-        : kbs.filter((k) => k.scope === "global").map((k) => k.id),
+        : explicitBinding
+          ? explicitBinding.mountedKbIds
+          : kbs.filter((k) => k.scope === "global").map((k) => k.id),
     );
     const port = ov?.mcp?.port || ov?.settings?.mcpPort || 39745;
     const roomMcpUrl = effectiveRoomId
@@ -1274,6 +1575,13 @@ export async function mount(root, api) {
                             ${state.navSyncLiveAvailable ? `实时连接群共享记忆 (v${state.navSyncVersion})` : "离线预览模式（可一键复制粘贴）"}
                           </span>
                           ${p.hasExistingKbSection ? `<span class="ekb-pill ekb-pill-indigo">已存在外脑导航卡</span>` : ""}
+                          ${
+                            p.compactLevel === "compact"
+                              ? `<span class="ekb-pill ekb-pill-amber">已自动紧凑压缩适配 4 KiB</span>`
+                              : p.compactLevel === "minimal"
+                                ? `<span class="ekb-pill ekb-pill-amber">已启用极简模式适配 4 KiB</span>`
+                                : ""
+                          }
                         </div>
                         ${
                           !p.ok
@@ -1813,12 +2121,19 @@ export async function mount(root, api) {
     const doc = state.detailDoc;
     if (!doc) return "";
     const hasEmbedding = Boolean(state.overview?.defaultEmbedding);
-    const isText = [".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html"].includes(
-      String(doc.ext || "").toLowerCase(),
-    ) || doc.sourceType === "note";
+    const isText = isPlainTextExt(doc.ext, state.overview) || doc.sourceType === "note";
     const rel = state.detailRelated || { outgoing: [], backlinks: [], related: [] };
     const totalLinks = rel.outgoing.length + rel.backlinks.length + rel.related.length;
     const revs = state.detailRevisions || [];
+    const editValues = state.detailEditDraft || {
+      title: doc.title || "",
+      filePath: doc.filePath || "",
+      summary: doc.summary || "",
+      outlineText: outlineToEditorText(doc.outline),
+      problemsText: (doc.problems || []).map((p) => p.question).join("\n"),
+      tagsText: (doc.tags || []).join(", "),
+      notes: doc.notes || "",
+    };
 
     const renderGraphList = (items, emptyMsg) =>
       items.length === 0
@@ -1867,31 +2182,31 @@ export async function mount(root, api) {
               <form data-form="update-doc" id="ekb-update-doc-form">
                 <div class="ekb-field">
                   <label class="ekb-label">标题</label>
-                  <input class="ekb-input" name="title" value="${escapeHtml(doc.title)}" required />
+                  <input class="ekb-input" name="title" value="${escapeHtml(editValues.title)}" required />
                 </div>
                 <div class="ekb-field">
                   <label class="ekb-label">原文件路径 / URL</label>
-                  <input class="ekb-input" name="filePath" value="${escapeHtml(doc.filePath)}" />
+                  <input class="ekb-input" name="filePath" value="${escapeHtml(editValues.filePath)}" />
                 </div>
                 <div class="ekb-field">
                   <label class="ekb-label">外脑摘要 <span class="ekb-hint">告诉群聊 Agent 这份资料的核心内容与适用场景</span></label>
-                  <textarea class="ekb-textarea" name="summary" rows="3">${escapeHtml(doc.summary)}</textarea>
+                  <textarea class="ekb-textarea" name="summary" rows="3">${escapeHtml(editValues.summary)}</textarea>
                 </div>
                 <div class="ekb-field">
                   <label class="ekb-label">章节 / 页码大纲（每行一条，支持 <code>P1-12: 章节名</code>）</label>
-                  <textarea class="ekb-textarea" name="outlineText" rows="4">${escapeHtml(outlineToEditorText(doc.outline))}</textarea>
+                  <textarea class="ekb-textarea" name="outlineText" rows="4">${escapeHtml(editValues.outlineText)}</textarea>
                 </div>
                 <div class="ekb-field">
                   <label class="ekb-label">关联问题（借鉴 MaxKB · 每行一个提问，极大提升零向量召回率）</label>
-                  <textarea class="ekb-textarea" name="problemsText" rows="4">${escapeHtml((doc.problems || []).map((p) => p.question).join("\n"))}</textarea>
+                  <textarea class="ekb-textarea" name="problemsText" rows="4">${escapeHtml(editValues.problemsText)}</textarea>
                 </div>
                 <div class="ekb-field">
                   <label class="ekb-label">标签（逗号分隔）</label>
-                  <input class="ekb-input" name="tagsText" value="${escapeHtml((doc.tags || []).join(", "))}" />
+                  <input class="ekb-input" name="tagsText" value="${escapeHtml(editValues.tagsText)}" />
                 </div>
                 <div class="ekb-field">
                   <label class="ekb-label">使用备注 / 笔记正文 <span class="ekb-hint">支持 <code>[[doc-xxxxxx]]</code> 或 <code>[[标题]]</code> 建立知识互链</span></label>
-                  <textarea class="ekb-textarea" name="notes" rows="4">${escapeHtml(doc.notes)}</textarea>
+                  <textarea class="ekb-textarea" name="notes" rows="4">${escapeHtml(editValues.notes)}</textarea>
                 </div>
               </form>
             `
@@ -2591,12 +2906,17 @@ export async function mount(root, api) {
   // -------------------- Event Wiring --------------------
 
   async function handleFileUploadForMode(files, mode) {
+    if (mode === "quick") syncQuickDraftFromDom();
     const targetKbId = state.quickDraft.kbId || state.selectedKbId || state.overview?.kbs?.[0]?.id;
     if (!targetKbId) {
       setError("请先选择一个知识库");
       return;
     }
     for (const file of files) {
+      if (file.size > CLIENT_MAX_UPLOAD_BYTES) {
+        setError(`文件 ${file.name}（${formatBytes(file.size)}）超过 50 MiB 上限，建议使用本机路径引用模式（零复制）`);
+        continue;
+      }
       try {
         const base64Data = await readFileAsBase64(file);
         const uploaded = await invoke("doc.upload", {
@@ -2792,6 +3112,7 @@ export async function mount(root, api) {
           const input = root.querySelector("[data-manual-room]");
           state.manualRoomId = String(input?.value || "").trim();
           state.selectedRoomId = "";
+          state.navSyncPreview = null;
           render();
         } else if (act === "toggle-hit-mcp-preview") {
           state.hitShowMcpPreview = !state.hitShowMcpPreview;
@@ -2812,8 +3133,17 @@ export async function mount(root, api) {
           await invoke("settings.apply", { mcpToken: "" });
           await refreshOverview({ reloadDocs: false });
           showToast("已清除 MCP Bearer Token");
+        } else if (act === "clear-doc-search") {
+          state.docQuery = "";
+          await loadDocs(state.selectedKbId);
+        } else if (act === "reset-doc-filters") {
+          state.docQuery = "";
+          state.docExtFilter = "";
+          state.docStatusFilter = "";
+          await loadDocs(state.selectedKbId);
         } else if (act === "inspect-quick-path") {
-          const fp = root.querySelector("[data-quick-filepath]")?.value?.trim() || "";
+          syncQuickDraftFromDom();
+          const fp = state.quickDraft.filePath.trim();
           if (!fp) return;
           try {
             const info = await invoke("doc.inspectPath", { filePath: fp });
@@ -2984,6 +3314,9 @@ export async function mount(root, api) {
     // Search & filter docs
     const docSearch = root.querySelector("[data-doc-search]");
     if (docSearch) {
+      docSearch.addEventListener("input", () => {
+        state.docQuery = docSearch.value;
+      });
       docSearch.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           state.docQuery = docSearch.value;
@@ -3000,6 +3333,13 @@ export async function mount(root, api) {
       docExt.addEventListener("change", () => {
         state.docExtFilter = docExt.value;
         void loadDocs(state.selectedKbId);
+      });
+    }
+    const docStatusFilter = root.querySelector("[data-doc-status-filter]");
+    if (docStatusFilter) {
+      docStatusFilter.addEventListener("change", () => {
+        state.docStatusFilter = docStatusFilter.value;
+        render();
       });
     }
 
@@ -3183,8 +3523,12 @@ export async function mount(root, api) {
     }
     root.querySelectorAll("[data-toggle-doc]").forEach((cb) => {
       cb.addEventListener("change", async () => {
-        await invoke("doc.update", { docId: cb.getAttribute("data-toggle-doc"), enabled: cb.checked });
-        await refreshOverview();
+        try {
+          await invoke("doc.update", { docId: cb.getAttribute("data-toggle-doc"), enabled: cb.checked });
+          await refreshOverview();
+        } catch (err) {
+          setError(err);
+        }
       });
     });
     root.querySelectorAll("[data-delete-doc]").forEach((btn) => {
@@ -3194,9 +3538,13 @@ export async function mount(root, api) {
           btn.textContent = "确认?";
           return;
         }
-        await invoke("doc.delete", { docId: btn.getAttribute("data-delete-doc") });
-        await refreshOverview();
-        showToast("已删除索引卡");
+        try {
+          await invoke("doc.delete", { docId: btn.getAttribute("data-delete-doc") });
+          await refreshOverview();
+          showToast("已删除索引卡");
+        } catch (err) {
+          setError(err);
+        }
       });
     });
 
@@ -3212,13 +3560,17 @@ export async function mount(root, api) {
       cb.addEventListener("change", async () => {
         const kbId = cb.getAttribute("data-toggle-room-kb");
         const roomId = cb.getAttribute("data-room-id");
-        if (cb.checked) {
-          await invoke("room.bindKb", { roomId, kbId, enabled: true });
-        } else {
-          await invoke("room.unbindKb", { roomId, kbId });
+        try {
+          if (cb.checked) {
+            await invoke("room.bindKb", { roomId, kbId, enabled: true });
+          } else {
+            await invoke("room.unbindKb", { roomId, kbId });
+          }
+          await refreshOverview({ reloadDocs: false });
+          showToast(cb.checked ? "已挂载到当前群聊" : "已从当前群聊卸载");
+        } catch (err) {
+          setError(err);
         }
-        await refreshOverview({ reloadDocs: false });
-        showToast(cb.checked ? "已挂载到当前群聊" : "已从当前群聊卸载");
       });
     });
     root.querySelectorAll("[data-room-snippet]").forEach((btn) => {
@@ -3287,9 +3639,13 @@ export async function mount(root, api) {
     });
     root.querySelectorAll("[data-delete-model]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await invoke("model.delete", { id: btn.getAttribute("data-delete-model") });
-        await refreshOverview({ reloadDocs: false });
-        showToast("已删除模型配置");
+        try {
+          await invoke("model.delete", { id: btn.getAttribute("data-delete-model") });
+          await refreshOverview({ reloadDocs: false });
+          showToast("已删除模型配置");
+        } catch (err) {
+          setError(err);
+        }
       });
     });
 
@@ -3300,29 +3656,47 @@ export async function mount(root, api) {
     root.querySelectorAll("[data-close-drawer]").forEach((el) => {
       el.addEventListener("click", () => {
         const which = el.getAttribute("data-close-drawer");
-        if (which === "detail") state.detailDoc = null;
-        if (which === "import") state.importOpen = false;
+        if (which === "detail") {
+          state.detailDoc = null;
+          state.detailEditDraft = null;
+        }
+        if (which === "import") {
+          syncQuickDraftFromDom();
+          state.importOpen = false;
+        }
         if (which === "memory") state.memoryDrawerOpen = false;
         render();
       });
     });
     root.querySelectorAll("[data-detail-subtab]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.detailSubtab === "edit") syncDetailDraftFromDom();
         state.detailSubtab = btn.getAttribute("data-detail-subtab");
         render();
       });
     });
     root.querySelectorAll("[data-import-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => openImportDrawer(btn.getAttribute("data-import-mode")));
+      btn.addEventListener("click", () => {
+        if (state.importMode === "quick") syncQuickDraftFromDom();
+        openImportDrawer(btn.getAttribute("data-import-mode"));
+      });
     });
 
-    // Import quick draft sync
-    const srcSel = root.querySelector("[data-quick-source-type]");
-    if (srcSel) {
-      srcSel.addEventListener("change", () => {
-        state.quickDraft.sourceType = srcSel.value;
-        render();
+    // Live draft sync for Quick Create & Detail Edit forms
+    const quickFormEl = root.querySelector("form[data-form='create-doc-quick']");
+    if (quickFormEl) {
+      quickFormEl.addEventListener("input", () => syncQuickDraftFromDom());
+      quickFormEl.addEventListener("change", (e) => {
+        syncQuickDraftFromDom();
+        if (e.target && e.target.matches?.("[data-quick-source-type]")) {
+          render();
+        }
       });
+    }
+    const detailEditFormEl = root.querySelector("form[data-form='update-doc']");
+    if (detailEditFormEl) {
+      detailEditFormEl.addEventListener("input", () => syncDetailDraftFromDom());
+      detailEditFormEl.addEventListener("change", () => syncDetailDraftFromDom());
     }
 
     // Folder / Archive import controls
@@ -3376,6 +3750,11 @@ export async function mount(root, api) {
               render();
             })
             .catch((err) => setError(err));
+        } else if (
+          state.folderDraft.sourceMode === "uploaded_bundle" &&
+          state.folderDraft.bundleSourceItems?.length
+        ) {
+          previewBrowserFolderBundle(state.folderDraft.bundleSourceItems, state.folderDraft.bundleFolderName);
         }
       });
     }
@@ -3658,6 +4037,7 @@ export async function mount(root, api) {
               notes: String(fd.get("notes") || ""),
             });
             state.detailDoc = res.document;
+            state.detailEditDraft = null;
             const fresh = await invoke("doc.get", { docId: res.document.id });
             state.detailIndexMd = fresh.indexMarkdown || "";
             state.detailRevisions = fresh.revisions || [];
@@ -3752,7 +4132,9 @@ export async function mount(root, api) {
     if (disposed) return;
     if (e.key === "Escape") {
       if (state.detailDoc || state.importOpen || state.memoryDrawerOpen) {
+        if (state.importOpen && state.importMode === "quick") syncQuickDraftFromDom();
         state.detailDoc = null;
+        state.detailEditDraft = null;
         state.importOpen = false;
         state.memoryDrawerOpen = false;
         render();

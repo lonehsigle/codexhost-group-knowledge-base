@@ -160,7 +160,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
           <span class="ekb-side-badge">${escapeHtml(d?.mode === "hybrid" ? t("sidebar.mode.hybrid") : t("sidebar.mode.indexOnly"))}</span>
         </div>
 
-        ${state.error ? `<div class="ekb-side-toast" style="background:#dc2626;color:#ffffff">${escapeHtml(state.error)}</div>` : ""}
+        ${state.error ? `<div class="ekb-side-error" role="alert"><span>${escapeHtml(state.error)}</span><button type="button" class="ekb-side-btn" data-side-dismiss-error>✕</button></div>` : ""}
         ${state.toast ? `<div class="ekb-side-toast">${escapeHtml(state.toast)}</div>` : ""}
 
         <div class="ekb-side-section">
@@ -299,14 +299,28 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
       </div>
     `;
 
+    root.querySelector("[data-side-dismiss-error]")?.addEventListener("click", () => {
+      state.error = "";
+      render();
+    });
     root.querySelector("[data-side-refresh]")?.addEventListener("click", () => void refresh());
     root.querySelector("[data-side-copy-mcp]")?.addEventListener("click", async () => {
-      await copyToClipboard(snippets.codex);
-      showToast(t("sidebar.toastMcp"));
+      try {
+        await copyToClipboard(snippets.codex);
+        showToast(t("sidebar.toastMcp"));
+      } catch (err) {
+        state.error = err instanceof Error ? err.message : String(err);
+        render();
+      }
     });
     root.querySelector("[data-side-copy-proto]")?.addEventListener("click", async () => {
-      await copyToClipboard(snippets.protocol);
-      showToast(t("sidebar.toastProto"));
+      try {
+        await copyToClipboard(snippets.protocol);
+        showToast(t("sidebar.toastProto"));
+      } catch (err) {
+        state.error = err instanceof Error ? err.message : String(err);
+        render();
+      }
     });
     root.querySelector("[data-side-sync-nav]")?.addEventListener("click", async () => {
       if (!roomId) return;
@@ -389,13 +403,18 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
     root.querySelectorAll("[data-side-bind]").forEach((cb) => {
       cb.addEventListener("change", async () => {
         const kbId = cb.getAttribute("data-side-bind");
-        if (cb.checked) {
-          await invoke("room.bindKb", { roomId, kbId, enabled: true });
-        } else {
-          await invoke("room.unbindKb", { roomId, kbId });
+        try {
+          if (cb.checked) {
+            await invoke("room.bindKb", { roomId, kbId, enabled: true });
+          } else {
+            await invoke("room.unbindKb", { roomId, kbId });
+          }
+          await refresh();
+          showToast(cb.checked ? t("sidebar.toastBound") : t("sidebar.toastUnbound"));
+        } catch (err) {
+          state.error = err instanceof Error ? err.message : String(err);
+          render();
         }
-        await refresh();
-        showToast(cb.checked ? t("sidebar.toastBound") : t("sidebar.toastUnbound"));
       });
     });
 
@@ -409,18 +428,24 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
         render();
         return;
       }
-      const res = await invoke("search.hitTest", {
-        query: q,
-        roomId: roomId || undefined,
-        topK: 5,
-        recordGaps: true,
-        includeGroupMemory: true,
-      });
-      state.searchHits = res.hits || [];
-      state.searchMemoryHits = res.memoryHits || [];
-      if (res.gapRecorded) {
-        await refresh();
-      } else {
+      try {
+        const res = await invoke("search.hitTest", {
+          query: q,
+          roomId: roomId || undefined,
+          topK: 5,
+          recordGaps: true,
+          includeGroupMemory: true,
+        });
+        state.error = "";
+        state.searchHits = res.hits || [];
+        state.searchMemoryHits = res.memoryHits || [];
+        if (res.gapRecorded) {
+          await refresh();
+        } else {
+          render();
+        }
+      } catch (err) {
+        state.error = err instanceof Error ? err.message : String(err);
         render();
       }
     });
@@ -429,24 +454,30 @@ function mountRightSidebarView({ root, invoke, initialSessionId }) {
       e.preventDefault();
       const fd = new FormData(e.currentTarget);
       const filePath = String(fd.get("filePath") || "").trim();
-      await invoke("doc.create", {
-        kbId: String(fd.get("kbId") || ""),
-        sourceType: filePath ? (/^https?:\/\//iu.test(filePath) ? "url" : "file_ref") : "note",
-        filePath,
-        title: String(fd.get("title") || "").trim(),
-        summary: String(fd.get("summary") || "").trim(),
-        problems: String(fd.get("problems") || "")
-          .split(/[,，]/u)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        resolveGapId: state.quickResolveGapId || undefined,
-      });
-      state.quickOpen = false;
-      state.quickPrefillTitle = "";
-      state.quickPrefillProblems = "";
-      state.quickResolveGapId = "";
-      await refresh();
-      showToast(t("sidebar.toastCreated"));
+      try {
+        await invoke("doc.create", {
+          kbId: String(fd.get("kbId") || ""),
+          sourceType: filePath ? (/^https?:\/\//iu.test(filePath) ? "url" : "file_ref") : "note",
+          filePath,
+          title: String(fd.get("title") || "").trim(),
+          summary: String(fd.get("summary") || "").trim(),
+          problems: String(fd.get("problems") || "")
+            .split(/[,，]/u)
+            .map((s) => s.trim())
+            .filter(Boolean),
+          resolveGapId: state.quickResolveGapId || undefined,
+        });
+        state.error = "";
+        state.quickOpen = false;
+        state.quickPrefillTitle = "";
+        state.quickPrefillProblems = "";
+        state.quickResolveGapId = "";
+        await refresh();
+        showToast(t("sidebar.toastCreated"));
+      } catch (err) {
+        state.error = err instanceof Error ? err.message : String(err);
+        render();
+      }
     });
   }
 
