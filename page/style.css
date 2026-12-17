@@ -60,6 +60,8 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   color: var(--ekb-text);
   background: var(--ekb-bg);
+  display: block;
+  width: 100%;
   min-height: 100%;
   box-sizing: border-box;
   font-size: 13.5px;
@@ -159,7 +161,7 @@
   flex-wrap: wrap;
 }
 
-.ekb-title {
+.ekb-root .ekb-title {
   margin: 0;
   font-size: 20px;
   font-weight: 700;
@@ -168,7 +170,7 @@
   color: var(--ekb-text);
 }
 
-.ekb-subtitle {
+.ekb-root .ekb-subtitle {
   margin: 0;
   font-size: 12.5px;
   color: var(--ekb-text-muted);
@@ -504,15 +506,17 @@
   flex-wrap: wrap;
 }
 
-.ekb-card-title {
+.ekb-root .ekb-card-title {
   margin: 0;
   font-size: 14.5px;
   font-weight: 700;
+  line-height: 1.35;
   letter-spacing: -0.01em;
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  color: var(--ekb-text);
 }
 
 /* ==================== KB Sidebar List ==================== */
@@ -585,9 +589,9 @@
   margin-bottom: 14px;
 }
 
-.ekb-input,
-.ekb-select,
-.ekb-textarea {
+.ekb-root .ekb-input,
+.ekb-root .ekb-select,
+.ekb-root .ekb-textarea {
   width: 100%;
   border: 1px solid var(--ekb-border-strong);
   border-radius: var(--ekb-radius-sm);
@@ -601,37 +605,37 @@
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
 }
 
-.ekb-input::placeholder,
-.ekb-textarea::placeholder {
+.ekb-root .ekb-input::placeholder,
+.ekb-root .ekb-textarea::placeholder {
   color: var(--ekb-text-muted);
   opacity: 0.78;
 }
 
-.ekb-input:hover,
-.ekb-select:hover,
-.ekb-textarea:hover {
+.ekb-root .ekb-input:hover,
+.ekb-root .ekb-select:hover,
+.ekb-root .ekb-textarea:hover {
   border-color: var(--ekb-text-muted);
 }
 
-.ekb-input:focus,
-.ekb-select:focus,
-.ekb-textarea:focus {
+.ekb-root .ekb-input:focus,
+.ekb-root .ekb-select:focus,
+.ekb-root .ekb-textarea:focus {
   border-color: var(--ekb-accent);
   box-shadow: 0 0 0 3px var(--ekb-ring);
 }
 
-.ekb-textarea {
+.ekb-root .ekb-textarea {
   resize: vertical;
   min-height: 76px;
 }
 
-.ekb-toolbar .ekb-input {
+.ekb-root .ekb-toolbar .ekb-input {
   flex: 1 1 200px;
   width: auto;
   min-height: 32px;
 }
 
-.ekb-toolbar .ekb-select {
+.ekb-root .ekb-toolbar .ekb-select {
   width: auto;
   min-height: 32px;
 }
@@ -671,7 +675,7 @@
   gap: 10px;
 }
 
-.ekb-doc-title-btn {
+.ekb-root .ekb-doc-title-btn {
   appearance: none;
   border: none;
   background: transparent;
@@ -691,7 +695,7 @@
   transition: color 0.14s ease;
 }
 
-.ekb-doc-title-btn:hover {
+.ekb-root .ekb-doc-title-btn:hover {
   color: var(--ekb-accent-strong);
 }
 
@@ -856,7 +860,7 @@
   background: rgba(15, 23, 42, 0.44);
   backdrop-filter: blur(3px);
   -webkit-backdrop-filter: blur(3px);
-  z-index: 900;
+  z-index: 9990;
   display: flex;
   justify-content: flex-end;
 }
@@ -1011,7 +1015,7 @@
   position: fixed;
   right: 22px;
   bottom: 22px;
-  z-index: 1200;
+  z-index: 10010;
   background: rgba(15, 23, 42, 0.94);
   color: #f8fafc;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -1094,7 +1098,7 @@
   gap: 6px;
 }
 
-.ekb-graph-link {
+.ekb-root .ekb-graph-link {
   width: 100%;
   text-align: left;
   border: 1px solid var(--ekb-border);
@@ -1109,7 +1113,7 @@
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-.ekb-graph-link:hover {
+.ekb-root .ekb-graph-link:hover {
   border-color: var(--ekb-accent);
   background: var(--ekb-accent-soft);
 }

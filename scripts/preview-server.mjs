@@ -713,6 +713,70 @@ const htmlShell = `<!doctype html>
 </body>
 </html>`;
 
+const webPanelHtmlShell = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CH Web 左侧栏主面板模拟 — 外脑知识库 (仅加载 web/style.css)</title>
+  <link rel="stylesheet" href="/web/style.css" />
+  <style>
+    /* Simulate CH Web host Tailwind/Preflight global resets */
+    html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    button { background: transparent; border: 0; padding: 0; color: inherit; }
+    h1, h2, h3 { font-size: 2rem; font-weight: 800; margin: 14px 0; }
+    input, select, textarea { border: 0; background: transparent; }
+    .ch-shell { display: grid; grid-template-columns: 56px minmax(0, 1fr); min-height: 100vh; }
+    .ch-left-rail { background: #f8fafc; border-right: 1px solid #e2e8f0; display: flex; flex-direction: column; align-items: center; padding: 12px 0; gap: 10px; }
+    html[data-theme="dark"] .ch-left-rail { background: #0f172a; border-color: #1e293b; color: #e2e8f0; }
+    .ch-rail-btn { width: 36px; height: 36px; border-radius: 8px; border: 1px solid #cbd5e1; display: grid; place-items: center; cursor: pointer; font-size: 12px; }
+    .ch-main-panel { min-width: 0; min-height: 100vh; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <div class="ch-shell">
+    <nav class="ch-left-rail" aria-label="CH Web Left Rail">
+      <button id="web-panel-theme-toggle" class="ch-rail-btn" type="button" title="切换暗黑/浅色">🌓</button>
+    </nav>
+    <main id="main-panel-root" class="ch-main-panel"></main>
+  </div>
+  <script type="module">
+    import { activate as activateWeb } from "/web/index.mjs";
+
+    const backend = {
+      async invoke(method, params) {
+        const res = await fetch("/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ method, params }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || "RPC error");
+        return data.result;
+      }
+    };
+
+    document.getElementById("web-panel-theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+    });
+
+    activateWeb({
+      backend,
+      storage: { onChange: () => () => {} },
+      track: () => {},
+      rightSidebar: { registerTab: () => () => {} },
+      panels: {
+        register(panel) {
+          panel.render(document.getElementById("main-panel-root"), new AbortController().signal);
+          return () => {};
+        },
+      },
+    });
+  </script>
+</body>
+</html>`;
+
 async function readJsonBody(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -724,6 +788,11 @@ const server = createServer(async (req, res) => {
   if (u.pathname === "/" || u.pathname === "/index.html") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(htmlShell);
+    return;
+  }
+  if (u.pathname === "/web-panel") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(webPanelHtmlShell);
     return;
   }
   if (u.pathname === "/sample-info") {

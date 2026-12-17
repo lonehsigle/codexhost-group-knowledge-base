@@ -761,6 +761,59 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
   };
 }
 
+function ensurePageStyles(container) {
+  const doc = container?.ownerDocument;
+  if (!doc) return;
+  const rootNode = typeof container.getRootNode === "function" ? container.getRootNode() : doc;
+  const isShadow = typeof ShadowRoot !== "undefined" && rootNode instanceof ShadowRoot;
+  const target = isShadow ? rootNode : doc.head || doc.documentElement;
+  if (!target) return;
+
+  // In light DOM, if web/style.css (which embeds page styles) is already active, skip extra injection
+  if (!isShadow) {
+    try {
+      const probe = doc.createElement("div");
+      probe.className = "ekb-root";
+      probe.style.display = "none";
+      doc.body?.appendChild(probe);
+      const hasVar = Boolean(doc.defaultView?.getComputedStyle?.(probe)?.getPropertyValue("--ekb-bg")?.trim());
+      probe.remove();
+      if (hasVar) return;
+    } catch {
+      // fall through to explicit fallback stylesheet link
+    }
+  }
+
+  if (target.querySelector?.("[data-ekb-page-style]")) return;
+
+  // For ShadowRoot containers, clone any host-injected stylesheet containing `.ekb-root` first
+  if (isShadow) {
+    try {
+      for (const styleEl of doc.querySelectorAll("style")) {
+        if (styleEl.textContent && styleEl.textContent.includes(".ekb-root")) {
+          const clone = doc.createElement("style");
+          clone.setAttribute("data-ekb-page-style", "cloned");
+          clone.textContent = styleEl.textContent;
+          target.appendChild(clone);
+          return;
+        }
+      }
+    } catch {
+      // fall through to relative stylesheet link
+    }
+  }
+
+  try {
+    const link = doc.createElement("link");
+    link.rel = "stylesheet";
+    link.setAttribute("data-ekb-page-style", "fallback");
+    link.href = new URL("../page/style.css", import.meta.url).href;
+    target.appendChild(link);
+  } catch {
+    // ignore if host restricts relative stylesheet URLs
+  }
+}
+
 export function activate(api) {
   const invoke = (method, params) =>
     api.backend.invoke(method, params === undefined ? undefined : cleanJson(params));
@@ -817,9 +870,16 @@ export function activate(api) {
     const disposePanel = api.panels.register({
       id: "group-knowledge-base",
       title: { en: "External Brain KB", "zh-CN": "外脑知识库" },
+      icon: STRIP_ICON_SVG,
       placement: "main",
       render(container, panelSignal) {
         const doc = container.ownerDocument;
+        ensurePageStyles(container);
+        const host = doc.createElement("div");
+        host.style.width = "100%";
+        host.style.minHeight = "100%";
+        container.replaceChildren(host);
+
         const schemeListeners = new Set();
         const localeListeners = new Set();
         let currentScheme = detectColorScheme(doc);
@@ -846,11 +906,12 @@ export function activate(api) {
           localeListeners.clear();
           unmountFn?.();
           unmountFn = null;
+          host.remove();
         };
         panelSignal?.addEventListener?.("abort", cleanup, { once: true });
 
         void Promise.resolve(
-          mountFullPage(container, {
+          mountFullPage(host, {
             id: "group-knowledge-base",
             apiVersion: 1,
             hostTarget: "web",

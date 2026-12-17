@@ -41,6 +41,19 @@ for (const cssPath of [manifest.page?.style, manifest.web?.style].filter(Boolean
   }
 }
 
+// Guard: web/style.css must embed full page/style.css so CH Web main sidebar panels never render unstyled
+const PAGE_SYNC_MARKER = "/* === SYNCED PAGE WORKBENCH STYLES (from page/style.css) === */";
+const pageCss = readFileSync(path.join(root, manifest.page.style), "utf8").trim();
+const webCss = readFileSync(path.join(root, manifest.web.style), "utf8");
+const markerIdx = webCss.indexOf(PAGE_SYNC_MARKER);
+if (markerIdx === -1) {
+  throw new Error(`${manifest.web.style} is missing ${PAGE_SYNC_MARKER}; CH Web main sidebar panel requires synced page styles`);
+}
+const embeddedPageCss = webCss.slice(markerIdx + PAGE_SYNC_MARKER.length).trim();
+if (embeddedPageCss !== pageCss) {
+  throw new Error(`${manifest.web.style} embedded page styles are out of sync with ${manifest.page.style}`);
+}
+
 // Mirror CodexHost Extensions Registry static safety checks across packaged source files
 const BLOCKED_PATTERNS = [
   ["eval", /\beval\s*\(/u],

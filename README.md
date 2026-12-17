@@ -104,8 +104,8 @@
 需要 Node.js 22.5+（内置 `node:sqlite`），无第三方依赖：
 
 ```bash
-npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、BM25+向量/重排与 MCP 隔离全套 24 项测试
-npm run pack    # 校验版本、市场体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.3.1.zip
+npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、左侧栏样式守卫、BM25+向量/重排与 MCP 隔离全套 25 项测试
+npm run pack    # 校验版本、样式同步守卫、市场体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.3.2.zip
 npm run preview # 启动本地交互预览（内置模拟 group-memory、group-task-board 看板与本地 mock MCP、示例文件夹与三方群共享记忆）
 ```
 

@@ -2868,3 +2868,23 @@ test("v1.3.0 Task staging lifecycle: real-copy promote into formal vault/, resol
     await env.cleanup();
   }
 });
+
+test("v1.3.2 Web main sidebar panel stylesheet sync & cascade guard", async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const pageCss = (await readFile(path.join(repoRoot, "page/style.css"), "utf8")).trim();
+  const webCss = await readFile(path.join(repoRoot, "web/style.css"), "utf8");
+  const webJs = await readFile(path.join(repoRoot, "web/index.mjs"), "utf8");
+
+  const marker = "/* === SYNCED PAGE WORKBENCH STYLES (from page/style.css) === */";
+  const markerIdx = webCss.indexOf(marker);
+  assert.notEqual(markerIdx, -1, "web/style.css must embed page/style.css so CH Web left-sidebar panel is styled");
+  assert.equal(
+    webCss.slice(markerIdx + marker.length).trim(),
+    pageCss,
+    "Embedded workbench styles in web/style.css must match page/style.css verbatim",
+  );
+  assert.equal(/@import\b/iu.test(pageCss), false);
+  assert.equal(/@import\b/iu.test(webCss), false);
+  assert.ok(pageCss.includes(".ekb-root .ekb-btn.ekb-btn-indigo:hover:not(:disabled)"));
+  assert.ok(webJs.includes("ensurePageStyles(container)"));
+});
