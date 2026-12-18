@@ -16,11 +16,18 @@ import {
   GroupMemoryBridge,
   projectKbNavCard,
 } from "../backend/group-memory-bridge.mjs";
-import { activate } from "../backend/index.mjs";
+import { activate, guardIpcResponse } from "../backend/index.mjs";
 import { McpKnowledgeServer } from "../backend/mcp-server.mjs";
 import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "../backend/retrieval.mjs";
-import { SessionAssistManager } from "../backend/session-assist.mjs";
-import { KnowledgeBaseStore } from "../backend/store.mjs";
+import {
+  extractGroupRoomId,
+  extractThreadId,
+  findGroupRoomByThreadId,
+  getGroupRoom,
+  listGroupRooms,
+} from "../backend/rooms.mjs";
+import { formatHarnessLabel, KNOWN_HARNESS_LABELS, SessionAssistManager } from "../backend/session-assist.mjs";
+import { KnowledgeBaseStore, toJsonSafe } from "../backend/store.mjs";
 import {
   GROUP_TASK_BOARD_MARKER_END,
   GROUP_TASK_BOARD_MARKER_START,
@@ -2887,4 +2894,315 @@ test("v1.3.2 Web main sidebar panel stylesheet sync & cascade guard", async () =
   assert.equal(/@import\b/iu.test(webCss), false);
   assert.ok(pageCss.includes(".ekb-root .ekb-btn.ekb-btn-indigo:hover:not(:disabled)"));
   assert.ok(webJs.includes("ensurePageStyles(container)"));
+});
+
+test("CodexHost v0.49+ rooms: 4-tier formerThreadIds resolution, remote room/peer isolation & prefixed refs", async () => {
+  const env = await createTempEnv();
+  try {
+    const localRoomId = "11111111-4949-4111-8111-111111111111";
+    const remoteRoomId = "22222222-4949-4222-8222-222222222222";
+    const removedRoomId = "33333333-4949-4333-8333-333333333333";
+
+    await writeFile(
+      path.join(env.groupsDir, `${localRoomId}.json`),
+      JSON.stringify({
+        roomId: localRoomId,
+        title: "本地研发群",
+        memoryMaxBytes: 8192,
+        leaderMemberId: "m-lead",
+        formerSeatHistoryVersion: 2,
+        members: [
+          {
+            memberId: "m-lead",
+            handle: "architect",
+            threadId: "thr-new-lead",
+            formerThreadIds: ["thr-old-lead-1", "thr-shared-collision"],
+            status: "active",
+          },
+          {
+            memberId: "m-remote-peer",
+            handle: "peer_agent",
+            threadId: "thr-remote-peer-only",
+            hostId: "remote-host-abc",
+            status: "active",
+          },
+        ],
+      }),
+    );
+
+    await writeFile(
+      path.join(env.groupsDir, `${remoteRoomId}.json`),
+      JSON.stringify({
+        roomId: remoteRoomId,
+        title: "远端镜像群（必须隔离）",
+        remote: { hostId: "remote-host-abc" },
+        members: [
+          {
+            memberId: "m-rem",
+            handle: "rem",
+            threadId: "thr-new-lead",
+            status: "active",
+          },
+        ],
+      }),
+    );
+
+    await writeFile(
+      path.join(env.groupsDir, `${removedRoomId}.json`),
+      JSON.stringify({
+        roomId: removedRoomId,
+        title: "历史成员群",
+        members: [
+          {
+            memberId: "m-gone",
+            handle: "ex_member",
+            threadId: "thr-shared-collision",
+            formerThreadIds: ["thr-removed-former-only"],
+            status: "removed",
+          },
+        ],
+      }),
+    );
+
+    // 1. Prefixed ref parsers
+    assert.equal(extractGroupRoomId(`group:${localRoomId.toUpperCase()}`), localRoomId);
+    assert.equal(extractGroupRoomId(`group-room:${localRoomId}`), localRoomId);
+    assert.equal(extractGroupRoomId(`codex://groups/${localRoomId}?tab=kb`), localRoomId);
+    assert.equal(extractThreadId("codex://threads/thr-old-lead-1?focus=1"), "thr-old-lead-1");
+
+    // 2. Remote mirrored rooms and remote peer members are excluded
+    const rooms = await listGroupRooms(env.hostDataDir);
+    assert.equal(rooms.some((r) => r.roomId === remoteRoomId), false, "Remote mirrored room must be ignored");
+    const local = rooms.find((r) => r.roomId === localRoomId);
+    assert.ok(local);
+    assert.equal(local.memoryMaxBytes, 8192);
+    assert.equal(local.leaderMemberId, "m-lead");
+    assert.equal(local.formerSeatHistoryVersion, 2);
+    assert.equal(local.members.length, 1, "Remote peer seat must be filtered out");
+    assert.equal(await getGroupRoom(env.hostDataDir, remoteRoomId), null);
+    assert.equal(await findGroupRoomByThreadId(env.hostDataDir, "thr-remote-peer-only"), null);
+
+    // 3. Direct getGroupRoom accepts prefixed group refs
+    const byPrefixed = await getGroupRoom(env.hostDataDir, `group:${localRoomId}`);
+    assert.equal(byPrefixed?.roomId, localRoomId);
+
+    // 4. 4-tier priority threadId matching
+    // Tier 1: active current
+    const t1 = await findGroupRoomByThreadId(env.hostDataDir, "codex://threads/thr-new-lead");
+    assert.equal(t1?.room.roomId, localRoomId);
+    assert.equal(t1?.matchedFormerThread, false);
+
+    // Tier 2 beats Tier 3: active formerThreadIds wins over removed current threadId
+    const t2 = await findGroupRoomByThreadId(env.hostDataDir, "thr-shared-collision");
+    assert.equal(t2?.room.roomId, localRoomId);
+    assert.equal(t2?.matchedFormerThread, true);
+
+    // Tier 4: removed historical formerThreadIds fallback
+    const t4 = await findGroupRoomByThreadId(env.hostDataDir, "thr-removed-former-only");
+    assert.equal(t4?.room.roomId, removedRoomId);
+    assert.equal(t4?.matchedFormerThread, true);
+
+    // 5. MCP & backend room.resolve honor formerThreadIds and prefixed roomId
+    const store = await new KnowledgeBaseStore(env.extDataDir).init();
+    const kb = store.listKnowledgeBases()[0];
+    await store.createDocumentIndex({ kbId: kb.id, sourceType: "note", title: "重置会话检索测试", summary: "历史会话仍可查外脑" });
+    const mcp = new McpKnowledgeServer({ store, hostDataDir: env.hostDataDir });
+    await mcp.start({ port: 0 });
+    try {
+      const base = `http://127.0.0.1:${mcp.getStatus().port}`;
+      const listRpc = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "kb_list", arguments: { threadId: "codex://threads/thr-old-lead-1" } },
+        }),
+      }).then((r) => r.json());
+      assert.equal(listRpc.result.structuredContent.roomId, localRoomId);
+      assert.equal(listRpc.result.structuredContent.matchedFormerThread, true);
+    } finally {
+      await mcp.stop();
+      store.close();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("CodexHost v0.49+ harnesses: 23+ built-in labels & bounded ctx.harnesses.describe concurrency (<= 6)", async () => {
+  const env = await createTempEnv();
+  try {
+    // Verify newly added CodexHost v0.46-v0.49 harnesses have clean labels
+    for (const id of [
+      "codex",
+      "claude",
+      "opencode",
+      "gemini",
+      "antigravity",
+      "cursor-cli",
+      "kimi-code",
+      "kiro-cli",
+      "minimax-code",
+      "doubao",
+      "dsh",
+      "workbuddy",
+      "workbuddy-cn",
+      "qoder",
+      "qwen-code",
+      "copilot",
+      "grok",
+      "roo",
+    ]) {
+      assert.ok(KNOWN_HARNESS_LABELS[id], `Expected built-in harness label for "${id}"`);
+      assert.ok(formatHarnessLabel(id).length > 0);
+    }
+
+    // Create a mock CodexHost External Listener returning 14 harnesses
+    const harnessIds = [
+      "codex",
+      "claude",
+      "antigravity",
+      "cursor-cli",
+      "kimi-code",
+      "kiro-cli",
+      "minimax-code",
+      "doubao",
+      "dsh",
+      "workbuddy",
+      "workbuddy-cn",
+      "qoder",
+      "qwen-code",
+      "custom-agent-x",
+    ];
+    const mockHost = await startMockJsonServer((req, res) => {
+      if (req.url === "/v1/harness/list") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ harnesses: harnessIds }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      const credPath = path.join(env.hostDataDir, "cli-credentials.json");
+      await writeFile(
+        credPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          endpoint: mockHost.url,
+          token: "test-token",
+          pid: process.pid,
+          startedAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+
+      let inFlight = 0;
+      let peakInFlight = 0;
+      const assist = new SessionAssistManager({
+        dataDir: env.extDataDir,
+        codexHostDataDir: env.hostDataDir,
+        describeHarness: async (id) => {
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 15));
+          inFlight -= 1;
+          if (id === "custom-agent-x") return { id, name: "Custom Agent Official" };
+          if (id === "qoder") throw new Error("Simulated describe error");
+          return { id, name: KNOWN_HARNESS_LABELS[id] || id };
+        },
+      });
+
+      const info = await assist.getInfo({ forceRefresh: true });
+      assert.equal(info.available, true);
+      assert.equal(info.harnesses.length, harnessIds.length);
+      assert.ok(peakInFlight <= 6, `describeHarness concurrency must stay <= 6 (saw ${peakInFlight})`);
+      assert.equal(info.harnesses.find((h) => h.id === "custom-agent-x")?.name, "Custom Agent Official");
+      assert.equal(info.harnesses.find((h) => h.id === "qoder")?.name, "Qoder", "Failed describe must fall back gracefully");
+      await assist.dispose();
+    } finally {
+      await mockHost.close();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("CodexHost v0.49+ strict IPC contract: toJsonSafe sanitization, 2 MiB guard & fast dispose (< 1s)", async () => {
+  // 1. Strict JSON safety for nested arrays/NaN/Infinity/functions/Buffer/Date/circular
+  const circular = { a: 1, badNum: Number.NaN, inf: Number.POSITIVE_INFINITY, fn: () => {}, sym: Symbol("x") };
+  circular.self = circular;
+  const cleaned = toJsonSafe({
+    arr: [1, undefined, Number.NaN, Buffer.from("bin"), () => {}, new Date("2026-12-18T00:00:00.000Z")],
+    circular,
+  });
+  const serialized = JSON.stringify(cleaned);
+  assert.ok(!serialized.includes("undefined"));
+  assert.deepEqual(cleaned.arr, [1, null, null, null, null, "2026-12-18T00:00:00.000Z"]);
+  assert.equal(cleaned.circular.badNum, null);
+  assert.equal(cleaned.circular.inf, null);
+  assert.equal(cleaned.circular.self, null);
+  assert.equal("fn" in cleaned.circular, false);
+  assert.equal("sym" in cleaned.circular, false);
+
+  // 2. 2 MiB IPC payload guard trims oversized doc content & rejects unshrinkable >2 MiB payloads cleanly
+  const hugeContent = "A".repeat(2_200_000);
+  const trimmed = guardIpcResponse("doc.readContent", { content: hugeContent, title: "big.md" });
+  assert.equal(trimmed.ipcTruncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), "utf8") < 1_850_000);
+  assert.ok(trimmed.content.includes("Truncated to fit CodexHost 2 MiB IPC limit"));
+
+  assert.throws(
+    () => guardIpcResponse("kb.export", { blob: "X".repeat(2_100_000) }),
+    /exceeds CodexHost 2 MiB transport limit/u,
+  );
+
+  // 3. Backend dispose finishes well within CodexHost's strict 1000ms budget
+  const env = await createTempEnv();
+  try {
+    const handlers = new Map();
+    const dispose = await activate({
+      dataDir: env.extDataDir,
+      handle(method, fn) {
+        handlers.set(method, fn);
+      },
+      async readSettings() {
+        return { mcpEnabled: true, mcpPort: 0, mcpToken: "", mirrorIndexMarkdown: true };
+      },
+      async writeSettings() {},
+    });
+    await handlers.get("overview.get")();
+    const t0 = Date.now();
+    await dispose();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 900, `dispose() must complete under 900ms (took ${elapsed}ms)`);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("CodexHost v0.49+ Web & Page contract checks: watchGroups, openMain, openThread, color-scheme & Escape stopPropagation", async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const webJs = await readFile(path.join(repoRoot, "web/index.mjs"), "utf8");
+  const pageJs = await readFile(path.join(repoRoot, "page/index.mjs"), "utf8");
+  const pageCss = await readFile(path.join(repoRoot, "page/style.css"), "utf8");
+
+  assert.ok(webJs.includes("api.threads?.watchGroups"), "web/index.mjs should subscribe to api.threads.watchGroups");
+  assert.ok(webJs.includes("api.panels?.openMain"), "web/index.mjs should support api.panels.openMain");
+  assert.ok(webJs.includes("data-cx-color-scheme"), "web/index.mjs should observe data-cx-color-scheme");
+  assert.ok(webJs.includes("data-color-scheme"), "web/index.mjs should observe data-color-scheme");
+  assert.ok(webJs.includes("navigate: api.navigate"), "web/index.mjs should pass navigate API to full page");
+  assert.ok(webJs.includes("storage: api.storage"), "web/index.mjs should pass storage API to full page");
+  assert.ok(webJs.includes("data-cx-web-ext-right-strip-action"), "web/index.mjs should fallback to strip button for sibling task board");
+
+  assert.ok(pageJs.includes("e.stopPropagation()"), "page/index.mjs must stop Escape propagation when closing inner drawers");
+  assert.ok(pageJs.includes("api.navigate?.openThread"), "page/index.mjs should support api.navigate.openThread");
+  assert.ok(pageJs.includes('setAttribute("data-color-scheme"'), "page/index.mjs should sync data-color-scheme");
+  assert.ok(pageJs.includes('setAttribute("data-host-target"'), "page/index.mjs should sync data-host-target");
+
+  assert.ok(pageCss.includes("--cx-page-bg"), "page/style.css should integrate --cx-page-* host tokens");
+  assert.ok(pageCss.includes("--dsh-frame-top-clearance"), "page/style.css should respect top frame safe clearance");
+  assert.ok(pageCss.includes("color-scheme: inherit"), "page/style.css should set color-scheme: inherit on form controls");
 });

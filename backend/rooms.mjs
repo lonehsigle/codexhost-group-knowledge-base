@@ -2,6 +2,38 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const GROUP_REF_RE = /^(?:codex:\/\/groups\/|group-room:|group:)(.+)$/iu;
+const THREAD_REF_RE = /^codex:\/\/threads\/(.+)$/iu;
+const MAX_FORMER_THREAD_IDS = 32;
+
+/**
+ * Extract a canonical room ID from bare UUID or CodexHost prefixed references
+ * (`group:<uuid>`, `group-room:<uuid>`, `codex://groups/<uuid>`).
+ */
+export function extractGroupRoomId(raw) {
+  if (typeof raw !== "string") return "";
+  let text = raw.trim();
+  if (!text) return "";
+  const match = GROUP_REF_RE.exec(text);
+  if (match) {
+    text = match[1].trim().replace(/[/?#].*$/u, "");
+  }
+  return UUID_RE.test(text) ? text.toLowerCase() : text;
+}
+
+/**
+ * Extract a bare thread ID from raw input or `codex://threads/<threadId>` deep links.
+ */
+export function extractThreadId(raw) {
+  if (typeof raw !== "string") return "";
+  let text = raw.trim();
+  if (!text) return "";
+  const match = THREAD_REF_RE.exec(text);
+  if (match) {
+    text = match[1].trim().replace(/[/?#].*$/u, "");
+  }
+  return text;
+}
 
 /**
  * Derive shared Host data directory from extension dataDir:
@@ -11,12 +43,39 @@ export function resolveHostDataDir(extensionDataDir) {
   return path.resolve(extensionDataDir, "..", "..");
 }
 
+function isRemoteMirroredRecord(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw.remote === true) return true;
+  if (raw.remote && typeof raw.remote === "object") return true;
+  if (typeof raw.hostId === "string" && raw.hostId.trim()) return true;
+  if (typeof raw.remoteHostId === "string" && raw.remoteHostId.trim()) return true;
+  return false;
+}
+
+function normalizeFormerThreadIds(rawList, currentThreadId) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const seen = new Set();
+  if (currentThreadId) seen.add(currentThreadId);
+  const out = [];
+  for (const item of rawList) {
+    const id = extractThreadId(typeof item === "string" ? item : "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_FORMER_THREAD_IDS) break;
+  }
+  return out;
+}
+
 function normalizeMember(raw) {
   if (!raw || typeof raw !== "object") return null;
+  // Isolate remote peer seats so shared-host mirrored members cannot collide with local threadIds
+  if (isRemoteMirroredRecord(raw)) return null;
   const memberId = typeof raw.memberId === "string" ? raw.memberId.trim() : "";
   const handle = typeof raw.handle === "string" ? raw.handle.trim() : "";
-  const threadId = typeof raw.threadId === "string" ? raw.threadId.trim() : "";
-  if (!memberId || !handle || !threadId) return null;
+  const threadId = extractThreadId(typeof raw.threadId === "string" ? raw.threadId : "");
+  const formerThreadIds = normalizeFormerThreadIds(raw.formerThreadIds, threadId);
+  if (!memberId || !handle || (!threadId && formerThreadIds.length === 0)) return null;
   const displayName =
     typeof raw.displayName === "string" && raw.displayName.trim()
       ? raw.displayName.trim()
@@ -34,6 +93,7 @@ function normalizeMember(raw) {
     handle,
     displayName,
     threadId,
+    formerThreadIds,
     harnessId: typeof raw.harnessId === "string" ? raw.harnessId : null,
     status,
     roleSlug: typeof raw.roleSlug === "string" ? raw.roleSlug : null,
@@ -43,7 +103,9 @@ function normalizeMember(raw) {
 
 function normalizeRoom(raw, expectedId) {
   if (!raw || typeof raw !== "object") return null;
-  const rawRoomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
+  // Exclude read-only remote mirrored group rooms from local room discovery
+  if (isRemoteMirroredRecord(raw)) return null;
+  const rawRoomId = extractGroupRoomId(typeof raw.roomId === "string" ? raw.roomId : "");
   if (!rawRoomId) return null;
   const roomId = UUID_RE.test(rawRoomId) ? rawRoomId.toLowerCase() : rawRoomId;
   const normalizedExpected =
@@ -56,6 +118,16 @@ function normalizeRoom(raw, expectedId) {
   const members = Array.isArray(raw.members)
     ? raw.members.map(normalizeMember).filter((item) => item !== null)
     : [];
+  const memoryMaxBytes =
+    Number.isInteger(raw.memoryMaxBytes) && raw.memoryMaxBytes > 0 ? raw.memoryMaxBytes : null;
+  const leaderMemberId =
+    typeof raw.leaderMemberId === "string" && raw.leaderMemberId.trim()
+      ? raw.leaderMemberId.trim()
+      : null;
+  const formerSeatHistoryVersion =
+    Number.isInteger(raw.formerSeatHistoryVersion) && raw.formerSeatHistoryVersion >= 0
+      ? raw.formerSeatHistoryVersion
+      : null;
   return {
     roomId,
     title,
@@ -63,6 +135,9 @@ function normalizeRoom(raw, expectedId) {
     pinned: raw.pinned === true,
     relayPaused: raw.relayPaused === true,
     lastSeq: Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0 ? raw.lastSeq : 0,
+    memoryMaxBytes,
+    leaderMemberId,
+    formerSeatHistoryVersion,
     updatedAt:
       typeof raw.updatedAt === "string"
         ? raw.updatedAt
@@ -123,11 +198,14 @@ export async function listGroupRooms(hostDataDir) {
 }
 
 export async function getGroupRoom(hostDataDir, roomId) {
-  if (typeof roomId !== "string" || !UUID_RE.test(roomId.trim())) return null;
-  const rawTrimmed = roomId.trim();
-  const canonicalId = rawTrimmed.toLowerCase();
+  const extracted = extractGroupRoomId(roomId);
+  if (!extracted || !UUID_RE.test(extracted)) return null;
+  const canonicalId = extracted.toLowerCase();
+  const rawTrimmed = typeof roomId === "string" ? roomId.trim() : canonicalId;
   const candidateFiles =
-    rawTrimmed === canonicalId ? [`${canonicalId}.json`] : [`${canonicalId}.json`, `${rawTrimmed}.json`];
+    rawTrimmed === canonicalId || !UUID_RE.test(rawTrimmed)
+      ? [`${canonicalId}.json`]
+      : [`${canonicalId}.json`, `${rawTrimmed}.json`];
   const dirs = resolveGroupsDirectories(hostDataDir);
   for (const groupsDir of dirs) {
     for (const fileName of candidateFiles) {
@@ -143,23 +221,53 @@ export async function getGroupRoom(hostDataDir, roomId) {
   return null;
 }
 
+/**
+ * 4-tier priority resolution for member seat threadId (supports CodexHost v0.40–v0.49+
+ * `groups/member/reset` and `groups/member/rebind` `formerThreadIds` history):
+ * 1. Active member current `threadId`
+ * 2. Active member historical `formerThreadIds`
+ * 3. Removed member current `threadId`
+ * 4. Removed member historical `formerThreadIds`
+ */
 export function findRoomInListByThreadId(rooms, threadId) {
-  if (!Array.isArray(rooms) || typeof threadId !== "string" || !threadId.trim()) return null;
-  const target = threadId.trim();
-  let fallback = null;
+  if (!Array.isArray(rooms)) return null;
+  const target = extractThreadId(threadId);
+  if (!target) return null;
+
+  let activeFormer = null;
+  let removedCurrent = null;
+  let removedFormer = null;
+
   for (const room of rooms) {
-    const member = (room.members ?? []).find((m) => m.threadId === target);
-    if (!member) continue;
-    if (member.status !== "removed") {
-      return { room, member };
+    for (const member of room.members ?? []) {
+      const isRemoved = member.status === "removed";
+      if (member.threadId === target) {
+        if (!isRemoved) {
+          return { room, member, matchedFormerThread: false };
+        }
+        if (!removedCurrent) {
+          removedCurrent = { room, member, matchedFormerThread: false };
+        }
+        continue;
+      }
+      if (Array.isArray(member.formerThreadIds) && member.formerThreadIds.includes(target)) {
+        if (!isRemoved) {
+          if (!activeFormer) {
+            activeFormer = { room, member, matchedFormerThread: true };
+          }
+        } else if (!removedFormer) {
+          removedFormer = { room, member, matchedFormerThread: true };
+        }
+      }
     }
-    if (!fallback) fallback = { room, member };
   }
-  return fallback;
+
+  return activeFormer || removedCurrent || removedFormer || null;
 }
 
 export async function findGroupRoomByThreadId(hostDataDir, threadId) {
-  if (typeof threadId !== "string" || !threadId.trim()) return null;
+  const target = extractThreadId(threadId);
+  if (!target) return null;
   const rooms = await listGroupRooms(hostDataDir);
-  return findRoomInListByThreadId(rooms, threadId);
+  return findRoomInListByThreadId(rooms, target);
 }

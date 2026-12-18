@@ -51,6 +51,7 @@ const MESSAGES = {
     "gaps.dispatchTask": "派发看板任务",
     "gaps.dismiss": "忽略",
     "sidebar.title": "外脑知识库 (MCP)",
+    "sidebar.openWorkbench": "管理台",
     "sidebar.mode.hybrid": "向量混合",
     "sidebar.mode.indexOnly": "零配置索引",
     "sidebar.mounted": "当前群",
@@ -79,6 +80,7 @@ const MESSAGES = {
     "sidebar.toastBound": "已挂载到当前群",
     "sidebar.toastUnbound": "已取消挂载",
     "sidebar.toastCreated": "已新建外脑索引卡",
+    "assist.openThread": "在 CodexHost 中打开会话",
   },
   en: {
     "app.title": "External Brain KB",
@@ -128,6 +130,7 @@ const MESSAGES = {
     "gaps.dispatchTask": "Send to Task Board",
     "gaps.dismiss": "Dismiss",
     "sidebar.title": "External Brain (MCP)",
+    "sidebar.openWorkbench": "Workbench",
     "sidebar.mode.hybrid": "Hybrid Vector",
     "sidebar.mode.indexOnly": "Index Only",
     "sidebar.mounted": "Room",
@@ -156,6 +159,7 @@ const MESSAGES = {
     "sidebar.toastBound": "Mounted to current room",
     "sidebar.toastUnbound": "Unmounted from room",
     "sidebar.toastCreated": "Created index card",
+    "assist.openThread": "Open Thread in CodexHost",
   },
 };
 

@@ -30,64 +30,132 @@ const STRIP_ICON_SVG =
       "</svg>",
   );
 
-function detectColorScheme(doc) {
-  const body = doc?.body;
-  const html = doc?.documentElement;
-  if (
-    body?.hasAttribute("data-ds-dark-theme") ||
-    html?.hasAttribute("data-ds-dark-theme") ||
-    html?.getAttribute("data-theme") === "dark" ||
-    body?.getAttribute("data-theme") === "dark" ||
-    html?.classList.contains("dark") ||
-    body?.classList.contains("dark")
-  ) {
-    return "dark";
+const GROUP_REF_PREFIX_RE = /^(?:codex:\/\/groups\/|group-room:|group:)(.+)$/iu;
+
+function normalizeSessionRef(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const match = GROUP_REF_PREFIX_RE.exec(trimmed);
+  if (match) return match[1].trim().replace(/[/?#].*$/u, "");
+  return trimmed;
+}
+
+function readAttrScheme(el) {
+  if (!el || typeof el.getAttribute !== "function") return "";
+  const cx = el.getAttribute("data-cx-color-scheme");
+  if (cx === "dark" || cx === "light") return cx;
+  const cs = el.getAttribute("data-color-scheme");
+  if (cs === "dark" || cs === "light") return cs;
+  const theme = el.getAttribute("data-theme");
+  if (theme === "dark" || theme === "light") return theme;
+  if (el.hasAttribute("data-ds-dark-theme") || el.classList?.contains("dark")) return "dark";
+  return "";
+}
+
+function detectColorScheme(containerOrDoc) {
+  const isDoc = containerOrDoc && containerOrDoc.nodeType === 9;
+  const el = isDoc ? null : containerOrDoc;
+  const doc = isDoc ? containerOrDoc : el?.ownerDocument;
+
+  // 1. Check closest CodexHost v0.47–v0.49 native attributes (`data-cx-color-scheme` / `data-color-scheme` / `data-theme`)
+  if (el && typeof el.closest === "function") {
+    const scoped = el.closest("[data-cx-color-scheme], [data-color-scheme], [data-theme], [data-ds-dark-theme]");
+    const scopedScheme = readAttrScheme(scoped);
+    if (scopedScheme) return scopedScheme;
   }
+
+  const html = doc?.documentElement;
+  const body = doc?.body;
+  const htmlScheme = readAttrScheme(html);
+  if (htmlScheme) return htmlScheme;
+  const bodyScheme = readAttrScheme(body);
+  if (bodyScheme) return bodyScheme;
+
+  // 2. Check computed CSS color-scheme on container (right-sidebar.tsx sets style={{ colorScheme }})
+  try {
+    const computed = (el || body || html) && doc?.defaultView?.getComputedStyle?.(el || body || html)?.colorScheme;
+    if (computed === "dark" || computed === "only dark") return "dark";
+    if (computed === "light" || computed === "only light") return "light";
+  } catch {
+    // ignore
+  }
+
   if (doc?.defaultView?.matchMedia?.("(prefers-color-scheme: dark)")?.matches) {
     return "dark";
   }
   return "light";
 }
 
-function detectLocale(doc) {
-  const lang = doc?.documentElement?.lang || doc?.defaultView?.navigator?.language || "zh-CN";
+function detectLocale(containerOrDoc) {
+  const isDoc = containerOrDoc && containerOrDoc.nodeType === 9;
+  const el = isDoc ? null : containerOrDoc;
+  const doc = isDoc ? containerOrDoc : el?.ownerDocument;
+  const scopedLang = el && typeof el.closest === "function" ? el.closest("[lang]")?.getAttribute("lang") : "";
+  const lang = scopedLang || doc?.documentElement?.lang || doc?.defaultView?.navigator?.language || "zh-CN";
   return lang.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
 }
 
-function observeHostAppearance(doc, onChange) {
-  let scheme = detectColorScheme(doc);
-  let locale = detectLocale(doc);
+function observeHostAppearance(containerOrDoc, onChange) {
+  const isDoc = containerOrDoc && containerOrDoc.nodeType === 9;
+  const el = isDoc ? null : containerOrDoc;
+  const doc = isDoc ? containerOrDoc : el?.ownerDocument;
+  let scheme = detectColorScheme(containerOrDoc);
+  let locale = detectLocale(containerOrDoc);
   const check = () => {
-    const nextScheme = detectColorScheme(doc);
-    const nextLocale = detectLocale(doc);
+    const nextScheme = detectColorScheme(containerOrDoc);
+    const nextLocale = detectLocale(containerOrDoc);
     if (nextScheme !== scheme || nextLocale !== locale) {
       scheme = nextScheme;
       locale = nextLocale;
       onChange({ colorScheme: scheme, locale });
     }
   };
+  const attrFilter = [
+    "data-cx-color-scheme",
+    "data-color-scheme",
+    "data-theme",
+    "data-ds-dark-theme",
+    "class",
+    "style",
+    "lang",
+  ];
   const observer = new MutationObserver(check);
-  if (doc?.body) {
-    observer.observe(doc.body, {
-      attributes: true,
-      attributeFilter: ["data-ds-dark-theme", "class", "data-theme"],
-    });
+  const targets = new Set();
+  if (el) targets.add(el);
+  if (el?.parentElement) targets.add(el.parentElement);
+  const scoped = el?.closest?.("[data-cx-color-scheme], [data-color-scheme], [lang]");
+  if (scoped) targets.add(scoped);
+  if (doc?.body) targets.add(doc.body);
+  if (doc?.documentElement) targets.add(doc.documentElement);
+  for (const target of targets) {
+    try {
+      observer.observe(target, { attributes: true, attributeFilter: attrFilter });
+    } catch {
+      // ignore unobservable node
+    }
   }
-  if (doc?.documentElement) {
-    observer.observe(doc.documentElement, {
-      attributes: true,
-      attributeFilter: ["lang", "data-theme", "data-ds-dark-theme", "class"],
-    });
-  }
-  return () => observer.disconnect();
+  const mql = doc?.defaultView?.matchMedia?.("(prefers-color-scheme: dark)");
+  mql?.addEventListener?.("change", check);
+  return () => {
+    observer.disconnect();
+    mql?.removeEventListener?.("change", check);
+  };
 }
 
-function mountRightSidebarView({ root, invoke, initialSessionId, initialParams = null, openRightSidebarTab = null }) {
-  const doc = root.ownerDocument;
+function mountRightSidebarView({
+  root,
+  invoke,
+  initialSessionId,
+  initialParams = null,
+  openTaskBoardTab = null,
+  openMainPanel = null,
+  setTabTitle = null,
+}) {
   const state = {
-    sessionId: initialParams?.roomId || initialSessionId || "",
-    locale: detectLocale(doc),
-    colorScheme: detectColorScheme(doc),
+    sessionId: normalizeSessionRef(initialParams?.roomId || initialSessionId || ""),
+    locale: detectLocale(root),
+    colorScheme: detectColorScheme(root),
     data: null,
     searchQuery: initialParams?.query ? String(initialParams.query) : "",
     searchHits: null,
@@ -106,11 +174,28 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
 
   const t = (key) => createTranslator(state.locale)(key);
 
-  const stopAppearance = observeHostAppearance(doc, ({ colorScheme, locale }) => {
+  const stopAppearance = observeHostAppearance(root, ({ colorScheme, locale }) => {
     state.colorScheme = colorScheme;
     state.locale = locale;
     render();
   });
+
+  function updateHostTabTitle(data) {
+    if (typeof setTabTitle !== "function") return;
+    try {
+      const gapCount = Array.isArray(data?.openGaps) ? data.openGaps.length : 0;
+      if (gapCount > 0) {
+        setTabTitle({
+          en: `External Brain (${gapCount})`,
+          "zh-CN": `外脑知识库 (${gapCount})`,
+        });
+      } else {
+        setTabTitle(null);
+      }
+    } catch {
+      // ignore on hosts that do not support setTitle
+    }
+  }
 
   function showToast(msg) {
     if (disposed) return;
@@ -170,6 +255,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
       if (disposed) return;
       state.data = res;
       state.error = "";
+      updateHostTabTitle(res);
       render();
     } catch (err) {
       state.error = err instanceof Error ? err.message : String(err);
@@ -187,7 +273,8 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
     const tb = d?.taskBoard || { available: false, pendingDeliverables: [], stagingItems: [] };
     const pendingDeliverables = tb.available ? (tb.pendingDeliverables || []).slice(0, 3) : [];
     const stagingItems = tb.available ? (tb.stagingItems || []).slice(0, 4) : [];
-    const canOpenTaskBoardTab = typeof openRightSidebarTab === "function";
+    const canOpenTaskBoardTab = typeof openTaskBoardTab === "function";
+    const canOpenMainPanel = typeof openMainPanel === "function";
     const port = d?.mcp?.port || d?.settings?.mcpPort || 39745;
     const roomUrl = roomId
       ? `http://127.0.0.1:${port}/mcp/room/${encodeURIComponent(roomId)}`
@@ -202,10 +289,17 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
     });
 
     root.innerHTML = `
-      <div class="ekb-side-root" data-ekb-theme="${escapeHtml(state.colorScheme)}">
+      <div class="ekb-side-root" data-ekb-theme="${escapeHtml(state.colorScheme)}" data-color-scheme="${escapeHtml(state.colorScheme)}">
         <div class="ekb-side-header">
           <h3 class="ekb-side-title">${escapeHtml(t("sidebar.title"))}</h3>
-          <span class="ekb-side-badge">${escapeHtml(d?.mode === "hybrid" ? t("sidebar.mode.hybrid") : t("sidebar.mode.indexOnly"))}</span>
+          <div class="ekb-side-header-actions">
+            <span class="ekb-side-badge">${escapeHtml(d?.mode === "hybrid" ? t("sidebar.mode.hybrid") : t("sidebar.mode.indexOnly"))}</span>
+            ${
+              canOpenMainPanel
+                ? `<button type="button" class="ekb-side-btn" style="padding:2px 7px;font-size:11px" data-side-open-main>${escapeHtml(t("sidebar.openWorkbench"))}</button>`
+                : ""
+            }
+          </div>
         </div>
 
         ${state.error ? `<div class="ekb-side-error" role="alert"><span>${escapeHtml(state.error)}</span><button type="button" class="ekb-side-btn" data-side-dismiss-error>✕</button></div>` : ""}
@@ -465,6 +559,17 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
       state.error = "";
       render();
     });
+    root.querySelector("[data-side-open-main]")?.addEventListener("click", () => {
+      if (typeof openMainPanel !== "function") return;
+      try {
+        const opened = openMainPanel();
+        if (opened === false) {
+          showToast("当前宿主未能打开主面板，请点击左侧栏外脑图标");
+        }
+      } catch {
+        showToast("当前宿主未能打开主面板，请点击左侧栏外脑图标");
+      }
+    });
     root.querySelector("[data-side-refresh]")?.addEventListener("click", () => void refresh());
     root.querySelector("[data-side-copy-mcp]")?.addEventListener("click", async () => {
       try {
@@ -584,9 +689,12 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
     root.querySelectorAll("[data-side-open-task]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const taskId = btn.getAttribute("data-side-open-task") || "";
-        if (!taskId || !roomId || typeof openRightSidebarTab !== "function") return;
+        if (!taskId || !roomId || typeof openTaskBoardTab !== "function") return;
         try {
-          openRightSidebarTab("task-board", { params: { roomId, taskId } });
+          const opened = openTaskBoardTab({ roomId, taskId });
+          if (opened === false) {
+            showToast("请点击右侧栏「任务看板」图标查看该任务");
+          }
         } catch {
           showToast("当前宿主暂不支持直接跳转任务看板标签");
         }
@@ -729,8 +837,9 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
 
   return {
     setSession(nextId) {
-      if (nextId && nextId !== state.sessionId) {
-        state.sessionId = nextId;
+      const normalized = normalizeSessionRef(nextId);
+      if (normalized && normalized !== state.sessionId) {
+        state.sessionId = normalized;
         state.searchHits = null;
         state.searchMemoryHits = [];
         state.searchTaskHits = [];
@@ -740,7 +849,7 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
     },
     applyParams(params) {
       if (!params || typeof params !== "object") return;
-      const nextRoom = typeof params.roomId === "string" && params.roomId.trim() ? params.roomId.trim() : "";
+      const nextRoom = normalizeSessionRef(params.roomId || params.groupId || "");
       const nextQuery = typeof params.query === "string" && params.query.trim() ? params.query.trim() : "";
       if (nextRoom && nextRoom !== state.sessionId) {
         state.sessionId = nextRoom;
@@ -756,6 +865,11 @@ function mountRightSidebarView({ root, invoke, initialSessionId, initialParams =
       disposed = true;
       stopAppearance();
       if (toastTimer) clearTimeout(toastTimer);
+      try {
+        setTabTitle?.(null);
+      } catch {
+        // ignore
+      }
       root.replaceChildren();
     },
   };
@@ -818,8 +932,58 @@ export function activate(api) {
   const invoke = (method, params) =>
     api.backend.invoke(method, params === undefined ? undefined : cleanJson(params));
 
+  const activeSideViews = new Set();
+  const groupChangeListeners = new Set();
+  let groupsRefreshTimer = null;
+
+  const notifyMountedViews = (snapshot = null) => {
+    if (groupsRefreshTimer) clearTimeout(groupsRefreshTimer);
+    groupsRefreshTimer = setTimeout(() => {
+      groupsRefreshTimer = null;
+      for (const view of activeSideViews) {
+        void view.refresh();
+      }
+      for (const fn of groupChangeListeners) {
+        try {
+          fn(snapshot);
+        } catch {
+          // isolate listener errors
+        }
+      }
+    }, 140);
+  };
+  api.track?.(() => {
+    if (groupsRefreshTimer) {
+      clearTimeout(groupsRefreshTimer);
+      groupsRefreshTimer = null;
+    }
+    activeSideViews.clear();
+    groupChangeListeners.clear();
+  });
+
+  // Live Group Chat updates via CodexHost v0.47.1+ `api.threads.watchGroups` (graceful no-op on older hosts)
+  if (typeof api.threads?.watchGroups === "function") {
+    try {
+      let initialized = false;
+      const stopWatchGroups = api.threads.watchGroups((snapshot) => {
+        if (!initialized) {
+          initialized = true;
+          return;
+        }
+        notifyMountedViews(snapshot);
+      });
+      if (typeof stopWatchGroups === "function") api.track?.(stopWatchGroups);
+    } catch {
+      // ignore if host restricts watchGroups
+    }
+  }
+
   const stopStorage = api.storage?.onChange?.((values) => {
-    void invoke("settings.sync", values).catch(() => {});
+    void invoke("settings.sync", values)
+      .then(() => {
+        notifyMountedViews();
+      })
+      .catch(() => {});
   });
   if (stopStorage) api.track?.(stopStorage);
 
@@ -837,25 +1001,56 @@ export function activate(api) {
       showInGuide: true,
       pinInStrip: true,
       render(container, context) {
-        const host = container.ownerDocument.createElement("div");
+        const doc = container.ownerDocument;
+        const host = doc.createElement("div");
         container.replaceChildren(host);
+
+        const openTaskBoardTab = (params) => {
+          // 1. Try native rightSidebar.openTab (works in custom/preview hosts or if same-extension)
+          if (typeof api.rightSidebar?.openTab === "function") {
+            const ok = api.rightSidebar.openTab("task-board", { params });
+            if (ok !== false) return true;
+          }
+          // 2. CodexHost v0.47+ isolates openTab() per extension; gracefully click sibling strip button if mounted
+          const stripBtn = doc?.querySelector?.('[data-cx-web-ext-right-strip-action^="group-task-board:"]');
+          if (stripBtn && typeof stripBtn.click === "function") {
+            stripBtn.click();
+            return true;
+          }
+          return false;
+        };
+
+        const openMainPanel =
+          typeof api.panels?.openMain === "function"
+            ? () => api.panels.openMain("group-knowledge-base")
+            : null;
+
+        const initialId =
+          context.roomId ||
+          context.groupId ||
+          context.sessionId ||
+          context.session?.id ||
+          "";
+
         const view = mountRightSidebarView({
           root: host,
           invoke,
-          initialSessionId: context.sessionId,
+          initialSessionId: initialId,
           initialParams: context.params || null,
-          openRightSidebarTab:
-            typeof api.rightSidebar.openTab === "function"
-              ? (tabId, opts) => api.rightSidebar.openTab(tabId, opts)
-              : null,
+          openTaskBoardTab,
+          openMainPanel,
+          setTabTitle: typeof context.setTitle === "function" ? (title) => context.setTitle(title) : null,
         });
+        activeSideViews.add(view);
         const stopSession = context.onSessionChange?.((next) => {
-          if (next?.id) view.setSession(next.id);
+          const nextId = typeof next === "string" ? next : next?.roomId || next?.groupId || next?.id || "";
+          if (nextId) view.setSession(nextId);
         });
         const stopParams = context.onParamsChange?.((nextParams) => {
           view.applyParams(nextParams);
         });
         return () => {
+          activeSideViews.delete(view);
           stopSession?.();
           stopParams?.();
           view.dispose();
@@ -882,10 +1077,10 @@ export function activate(api) {
 
         const schemeListeners = new Set();
         const localeListeners = new Set();
-        let currentScheme = detectColorScheme(doc);
-        let currentLocale = detectLocale(doc);
+        let currentScheme = detectColorScheme(container);
+        let currentLocale = detectLocale(container);
 
-        const stopAppearance = observeHostAppearance(doc, ({ colorScheme, locale }) => {
+        const stopAppearance = observeHostAppearance(container, ({ colorScheme, locale }) => {
           if (colorScheme !== currentScheme) {
             currentScheme = colorScheme;
             for (const fn of schemeListeners) fn(currentScheme);
@@ -910,6 +1105,11 @@ export function activate(api) {
         };
         panelSignal?.addEventListener?.("abort", cleanup, { once: true });
 
+        const bridgedAssets =
+          api.assets && typeof api.assets.url === "function"
+            ? { url: async (assetPath) => api.assets.url(assetPath) }
+            : undefined;
+
         void Promise.resolve(
           mountFullPage(host, {
             id: "group-knowledge-base",
@@ -919,6 +1119,11 @@ export function activate(api) {
             colorScheme: currentScheme,
             signal: panelSignal,
             backend: api.backend,
+            storage: api.storage,
+            assets: bridgedAssets,
+            navigate: api.navigate,
+            harnesses: api.harnesses,
+            panels: api.panels,
             onLocaleChange: (cb) => {
               localeListeners.add(cb);
               return () => localeListeners.delete(cb);
@@ -926,6 +1131,10 @@ export function activate(api) {
             onColorSchemeChange: (cb) => {
               schemeListeners.add(cb);
               return () => schemeListeners.delete(cb);
+            },
+            onGroupsChange: (cb) => {
+              groupChangeListeners.add(cb);
+              return () => groupChangeListeners.delete(cb);
             },
           }),
         ).then((fn) => {

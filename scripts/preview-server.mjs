@@ -618,7 +618,9 @@ const htmlShell = `<!doctype html>
         </div>
       </div>
       <div id="sidebar-opentab-banner" data-preview-opentab-banner style="display:none;padding:6px 10px;font-size:11px;background:#ecfdf5;color:#065f46;border-bottom:1px solid #a7f3d0;"></div>
-      <div id="sidebar-root"></div>
+      <div id="sidebar-title-bar" data-preview-sidebar-title style="padding:4px 10px;font-size:11px;color:#475569;border-bottom:1px solid #e2e8f0;background:#f8fafc;">Tab 标题：外脑知识库</div>
+      <button type="button" data-cx-web-ext-right-strip-action="group-task-board:task-board" style="display:none" id="mock-taskboard-strip-btn"></button>
+      <div id="sidebar-root" data-cx-color-scheme="light"></div>
     </aside>
   </div>
   <script type="module">
@@ -639,11 +641,15 @@ const htmlShell = `<!doctype html>
     };
 
     const schemeListeners = new Set();
+    const storageListeners = new Set();
+    const groupsListeners = new Set();
     let currentScheme = "light";
     const themeBtn = document.getElementById("theme-toggle");
     themeBtn.addEventListener("click", () => {
       currentScheme = currentScheme === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-color-scheme", currentScheme);
       document.documentElement.setAttribute("data-theme", currentScheme);
+      document.getElementById("sidebar-root")?.setAttribute("data-cx-color-scheme", currentScheme);
       document.body.style.background = currentScheme === "dark" ? "#0b1117" : "#eef2f6";
       const side = document.querySelector(".preview-side");
       if (side) {
@@ -654,11 +660,36 @@ const htmlShell = `<!doctype html>
       for (const fn of schemeListeners) fn(currentScheme);
     });
 
+    window.__lastOpenedThread = null;
+    window.__lastOpenedMainPanel = null;
+    window.__lastOpenedRightTab = null;
+    window.__mockTaskBoardStripClicks = 0;
+    document.getElementById("mock-taskboard-strip-btn")?.addEventListener("click", () => {
+      window.__mockTaskBoardStripClicks += 1;
+      const banner = document.getElementById("sidebar-opentab-banner");
+      if (banner) {
+        banner.style.display = "block";
+        banner.textContent = "已通过右侧栏 Strip 图标切换到兄弟插件 group-task-board";
+      }
+    });
+
     await mount(document.getElementById("page-root"), {
       id: "group-knowledge-base",
+      hostTarget: "desktop",
       locale: "zh-CN",
       colorScheme: currentScheme,
       backend,
+      storage: {
+        onChange(cb) {
+          storageListeners.add(cb);
+          return () => storageListeners.delete(cb);
+        },
+      },
+      navigate: {
+        async openThread(threadId) {
+          window.__lastOpenedThread = threadId;
+        },
+      },
       onColorSchemeChange(cb) {
         schemeListeners.add(cb);
         return () => schemeListeners.delete(cb);
@@ -673,28 +704,56 @@ const htmlShell = `<!doctype html>
       currentSessionId = switcher.value;
       for (const fn of sessionListeners) fn({ id: currentSessionId });
     });
-    window.__lastOpenedRightTab = null;
     window.__triggerSideParams = (nextParams) => {
       for (const fn of paramsListeners) fn(nextParams);
+    };
+    window.__triggerGroupsWatch = (snapshot = { revision: Date.now(), groups: [] }) => {
+      for (const fn of groupsListeners) fn(snapshot);
     };
 
     activateWeb({
       backend,
-      storage: { onChange: () => () => {} },
+      storage: {
+        onChange(cb) {
+          storageListeners.add(cb);
+          return () => storageListeners.delete(cb);
+        },
+      },
+      navigate: {
+        async openThread(threadId) {
+          window.__lastOpenedThread = threadId;
+        },
+      },
+      threads: {
+        watchGroups(cb) {
+          groupsListeners.add(cb);
+          cb({ revision: 1, groups: [] });
+          return () => groupsListeners.delete(cb);
+        },
+      },
       track: () => {},
       rightSidebar: {
         openTab(tabId, opts) {
           window.__lastOpenedRightTab = { tabId, opts: opts || null };
-          const banner = document.getElementById("sidebar-opentab-banner");
-          if (banner) {
-            banner.style.display = "block";
-            banner.textContent = "已模拟跳转到右侧栏标签：" + tabId + " " + JSON.stringify(opts?.params || {});
-          }
+          // Simulate CodexHost v0.47+ per-extension isolation: returning false for foreign tabId triggers strip fallback
+          if (tabId !== "external-brain-kb") return false;
+          return true;
         },
         registerTab(tab) {
           tab.render(document.getElementById("sidebar-root"), {
             sessionId: currentSessionId,
             signal: new AbortController().signal,
+            setTitle(nextTitle) {
+              const bar = document.getElementById("sidebar-title-bar");
+              if (!bar) return;
+              const text =
+                nextTitle === null
+                  ? "外脑知识库"
+                  : typeof nextTitle === "string"
+                    ? nextTitle
+                    : nextTitle["zh-CN"] || nextTitle.en || "外脑知识库";
+              bar.textContent = "Tab 标题：" + text;
+            },
             onSessionChange(cb) {
               sessionListeners.add(cb);
               return () => sessionListeners.delete(cb);
@@ -707,7 +766,18 @@ const htmlShell = `<!doctype html>
           return () => {};
         },
       },
-      panels: { register: () => () => {} },
+      panels: {
+        register: () => () => {},
+        openMain(panelId) {
+          window.__lastOpenedMainPanel = panelId;
+          const banner = document.getElementById("sidebar-opentab-banner");
+          if (banner) {
+            banner.style.display = "block";
+            banner.textContent = "已通过 api.panels.openMain 打开主面板：" + panelId;
+          }
+          return true;
+        },
+      },
     });
   </script>
 </body>
@@ -728,6 +798,7 @@ const webPanelHtmlShell = `<!doctype html>
     input, select, textarea { border: 0; background: transparent; }
     .ch-shell { display: grid; grid-template-columns: 56px minmax(0, 1fr); min-height: 100vh; }
     .ch-left-rail { background: #f8fafc; border-right: 1px solid #e2e8f0; display: flex; flex-direction: column; align-items: center; padding: 12px 0; gap: 10px; }
+    html[data-color-scheme="dark"] .ch-left-rail,
     html[data-theme="dark"] .ch-left-rail { background: #0f172a; border-color: #1e293b; color: #e2e8f0; }
     .ch-rail-btn { width: 36px; height: 36px; border-radius: 8px; border: 1px solid #cbd5e1; display: grid; place-items: center; cursor: pointer; font-size: 12px; }
     .ch-main-panel { min-width: 0; min-height: 100vh; overflow-y: auto; }
@@ -756,14 +827,40 @@ const webPanelHtmlShell = `<!doctype html>
       }
     };
 
+    // Simulate CodexHost v0.49.0 standalone main panel Escape dismiss listener (bubble phase on window)
+    window.__hostEscDismissCount = 0;
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        window.__hostEscDismissCount += 1;
+      }
+    });
+
+    const webPanelGroupsListeners = new Set();
+    window.__triggerWebPanelGroupsWatch = (snapshot = { revision: Date.now(), groups: [] }) => {
+      for (const fn of webPanelGroupsListeners) fn(snapshot);
+    };
+
     document.getElementById("web-panel-theme-toggle").addEventListener("click", () => {
-      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      const next = document.documentElement.getAttribute("data-color-scheme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-color-scheme", next);
       document.documentElement.setAttribute("data-theme", next);
     });
 
     activateWeb({
       backend,
       storage: { onChange: () => () => {} },
+      threads: {
+        watchGroups(cb) {
+          webPanelGroupsListeners.add(cb);
+          cb({ revision: 1, groups: [] });
+          return () => webPanelGroupsListeners.delete(cb);
+        },
+      },
+      navigate: {
+        async openThread(threadId) {
+          window.__lastOpenedThread = threadId;
+        },
+      },
       track: () => {},
       rightSidebar: { registerTab: () => () => {} },
       panels: {
@@ -771,6 +868,7 @@ const webPanelHtmlShell = `<!doctype html>
           panel.render(document.getElementById("main-panel-root"), new AbortController().signal);
           return () => {};
         },
+        openMain: () => true,
       },
     });
   </script>

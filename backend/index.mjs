@@ -21,6 +21,8 @@ import {
   searchKnowledgeBases,
 } from "./retrieval.mjs";
 import {
+  extractGroupRoomId,
+  extractThreadId,
   findRoomInListByThreadId,
   getGroupRoom,
   listGroupRooms,
@@ -36,6 +38,64 @@ import {
   TASK_STATUS_LABELS,
   TaskBoardBridge,
 } from "./task-board-bridge.mjs";
+
+// CodexHost backend subprocess IPC frame ceiling is 2 MiB (2,097,152 bytes); reserve envelope headroom
+export const IPC_SAFE_MAX_BYTES = 1_850_000;
+
+function jsonByteLength(value) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+/**
+ * Guarantee every backend RPC response obeys CodexHost v0.45–v0.49+ strict JSON IPC
+ * serialization (no undefined/NaN/Infinity/function/symbol) and never breaches the 2 MiB frame limit.
+ */
+export function guardIpcResponse(method, rawValue, maxBytes = IPC_SAFE_MAX_BYTES) {
+  const safe = toJsonSafe(rawValue);
+  if (jsonByteLength(safe) <= maxBytes) return safe;
+
+  // Attempt graceful payload trimming for known large read responses
+  if (safe && typeof safe === "object" && !Array.isArray(safe)) {
+    const trimmed = { ...safe, ipcTruncated: true };
+    if (typeof trimmed.content === "string" && trimmed.content.length > 16_000) {
+      trimmed.content = `${trimmed.content.slice(0, 120_000)}\n\n[Truncated to fit CodexHost 2 MiB IPC limit]`;
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+    if (typeof trimmed.indexMarkdown === "string" && trimmed.indexMarkdown.length > 60_000) {
+      trimmed.indexMarkdown = `${trimmed.indexMarkdown.slice(0, 60_000)}\n\n<!-- truncated for IPC limit -->`;
+    }
+    if (trimmed.document && typeof trimmed.document === "object" && Array.isArray(trimmed.document.segments)) {
+      trimmed.document = {
+        ...trimmed.document,
+        segments: trimmed.document.segments.slice(0, 40).map((s) =>
+          s && typeof s === "object" && typeof s.content === "string" && s.content.length > 2000
+            ? { ...s, content: `${s.content.slice(0, 2000)}…` }
+            : s,
+        ),
+        segmentsTruncated: trimmed.document.segments.length > 40,
+      };
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+    if (Array.isArray(trimmed.documents)) {
+      trimmed.documents = trimmed.documents.map((d) =>
+        d && typeof d === "object"
+          ? {
+              ...d,
+              notes: typeof d.notes === "string" && d.notes.length > 400 ? `${d.notes.slice(0, 400)}…` : d.notes,
+              summary:
+                typeof d.summary === "string" && d.summary.length > 400 ? `${d.summary.slice(0, 400)}…` : d.summary,
+            }
+          : d,
+      );
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+  }
+
+  const actualBytes = jsonByteLength(safe);
+  throw new Error(
+    `IPC response for "${method}" (${actualBytes} bytes) exceeds CodexHost 2 MiB transport limit. Narrow the filter or split the knowledge base before exporting.`,
+  );
+}
 
 const DEFAULT_SETTINGS = {
   mcpEnabled: true,
@@ -85,7 +145,13 @@ export async function activate(ctx) {
   const groupMemoryBridge = new GroupMemoryBridge({ hostDataDir });
   const taskBoardBridge = new TaskBoardBridge({ hostDataDir });
   const mcp = new McpKnowledgeServer({ store, hostDataDir, groupMemoryBridge, taskBoardBridge });
-  const assist = new SessionAssistManager({ dataDir: ctx.dataDir, codexHostDataDir: hostDataDir });
+  const describeHarness =
+    typeof ctx?.harnesses?.describe === "function" ? (id) => ctx.harnesses.describe(id) : null;
+  const assist = new SessionAssistManager({
+    dataDir: ctx.dataDir,
+    codexHostDataDir: hostDataDir,
+    describeHarness,
+  });
 
   const stdioBridgePath = path.join(ctx.dataDir, "mcp-stdio-bridge.mjs");
   const runtimeInfoPath = path.join(ctx.dataDir, "mcp-runtime.json");
@@ -239,7 +305,8 @@ export async function activate(ctx) {
   function registerHandler(method, fn) {
     ctx.handle(method, async (params) => {
       await ensureReady();
-      return await fn(params);
+      const result = await fn(params);
+      return guardIpcResponse(method, result);
     });
   }
 
@@ -365,14 +432,23 @@ export async function activate(ctx) {
 
   registerHandler("room.resolve", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
-    const sessionId = String(params.sessionId ?? params.roomId ?? "").trim();
+    const rawSession = String(params.sessionId ?? params.roomId ?? "").trim();
+    const extractedRoomId = extractGroupRoomId(rawSession);
+    const extractedThreadId = extractThreadId(rawSession);
     const rooms = await listGroupRooms(hostDataDir).catch(() => []);
     let room = null;
-    if (sessionId) {
+    let matchedFormerThread = false;
+    if (rawSession) {
       room =
-        rooms.find((r) => r.roomId === sessionId.toLowerCase()) ||
-        findRoomInListByThreadId(rooms, sessionId)?.room ||
-        (await getGroupRoom(hostDataDir, sessionId).catch(() => null));
+        rooms.find((r) => r.roomId === extractedRoomId.toLowerCase()) ||
+        (await getGroupRoom(hostDataDir, extractedRoomId).catch(() => null));
+      if (!room) {
+        const byThread = findRoomInListByThreadId(rooms, extractedThreadId);
+        if (byThread) {
+          room = byThread.room;
+          matchedFormerThread = byThread.matchedFormerThread === true;
+        }
+      }
     }
     const roomId = room?.roomId || null;
     const allKbs = store.listKnowledgeBases();
@@ -430,6 +506,7 @@ export async function activate(ctx) {
     return toJsonSafe({
       room,
       roomId,
+      matchedFormerThread,
       rooms: rooms.map((r) => ({ roomId: r.roomId, title: r.title })),
       mode: defaultEmbedding ? "hybrid" : "index_only",
       defaultEmbedding,
@@ -476,7 +553,7 @@ export async function activate(ctx) {
   });
 
   registerHandler("room.bindings", async (params) => {
-    const rid = String(params?.roomId || "").trim().toLowerCase();
+    const rid = extractGroupRoomId(String(params?.roomId || "")).toLowerCase();
     const mounted = store.getEffectiveKnowledgeBasesForRoom(rid);
     return toJsonSafe({
       roomId: rid,
@@ -489,8 +566,9 @@ export async function activate(ctx) {
   // Room Mounting
   registerHandler("room.bindKb", async (params) => {
     const p = params || {};
+    const rid = extractGroupRoomId(String(p.roomId || "")).toLowerCase();
     return toJsonSafe({
-      mounted: store.setRoomBinding(p.roomId, p.kbId || p.kbSlug, {
+      mounted: store.setRoomBinding(rid, p.kbId || p.kbSlug, {
         enabled: p.enabled !== false,
         priority: p.priority,
         topK: p.topK,
@@ -500,15 +578,16 @@ export async function activate(ctx) {
   });
   registerHandler("room.unbindKb", async (params) => {
     const p = params || {};
+    const rid = extractGroupRoomId(String(p.roomId || "")).toLowerCase();
     const kb = store.getKnowledgeBase(p.kbId || p.kbSlug);
-    if (kb && (kb.scope === "global" || kb.ownerRoomId === String(p.roomId || "").toLowerCase())) {
+    if (kb && (kb.scope === "global" || kb.ownerRoomId === rid)) {
       // Explicitly disable global/owner KB for this room instead of deleting row
       return toJsonSafe({
-        mounted: store.setRoomBinding(p.roomId, kb.id, { enabled: false }),
+        mounted: store.setRoomBinding(rid, kb.id, { enabled: false }),
       });
     }
     return toJsonSafe({
-      mounted: store.removeRoomBinding(p.roomId, p.kbId || p.kbSlug),
+      mounted: store.removeRoomBinding(rid, p.kbId || p.kbSlug),
     });
   });
 
@@ -718,22 +797,23 @@ export async function activate(ctx) {
   // Search & MaxKB-style Hit Test
   registerHandler("search.hitTest", async (params) => {
     const p = params || {};
+    const normalizedRoomId = p.roomId ? extractGroupRoomId(String(p.roomId)).toLowerCase() : "";
     let kbIds = Array.isArray(p.kbIds) ? p.kbIds.filter(Boolean) : [];
     if (!kbIds.length && p.kbId) kbIds = [p.kbId];
-    if (!kbIds.length && p.roomId) {
-      kbIds = store.getEffectiveKnowledgeBasesForRoom(p.roomId).map((k) => k.id);
+    if (!kbIds.length && normalizedRoomId) {
+      kbIds = store.getEffectiveKnowledgeBasesForRoom(normalizedRoomId).map((k) => k.id);
     }
     let roomProjectPath = "";
     let roomTitle = "";
-    if (p.roomId) {
-      const room = await getGroupRoom(hostDataDir, p.roomId).catch(() => null);
+    if (normalizedRoomId) {
+      const room = await getGroupRoom(hostDataDir, normalizedRoomId).catch(() => null);
       roomProjectPath = room?.defaultCwd || "";
       roomTitle = room?.title || "";
     }
     const result = await searchKnowledgeBases(store, {
       query: p.query || "",
       kbIds,
-      roomId: p.roomId || "",
+      roomId: normalizedRoomId,
       roomTitle,
       roomProjectPath,
       mode: p.mode || "auto",
@@ -995,7 +1075,7 @@ export async function activate(ctx) {
   });
   registerHandler("room.previewNavCard", async (params) => {
     const p = params || {};
-    const roomId = String(p.roomId || "").trim().toLowerCase();
+    const roomId = extractGroupRoomId(String(p.roomId || "")).toLowerCase();
     if (!roomId) throw new Error("roomId is required");
     const mountedKbs = store.getEffectiveKnowledgeBasesForRoom(roomId);
     const docs = [];
@@ -1589,18 +1669,39 @@ export async function activate(ctx) {
 
   return async () => {
     disposed = true;
-    if (watchDebounce) clearTimeout(watchDebounce);
+    if (watchDebounce) {
+      clearTimeout(watchDebounce);
+      watchDebounce = null;
+    }
     try {
       settingsWatcher?.close();
     } catch {
       // ignore
     }
-    await readyPromise.catch(() => {});
-    await assist.dispose();
-    await enqueueConfig(async () => {
-      await mcp.stop();
-      await writeRuntimeArtifacts();
-    });
-    store.close();
+    // CodexHost backend subprocess gives dispose() a strict 1s timeout; finish MCP & SQLite shutdown cleanly within budget.
+    let budgetTimer;
+    const shutdownWork = (async () => {
+      await readyPromise.catch(() => {});
+      await Promise.allSettled([
+        assist.dispose({ timeoutMs: 350 }),
+        enqueueConfig(async () => {
+          await mcp.stop();
+          await writeRuntimeArtifacts();
+        }),
+      ]);
+    })();
+    await Promise.race([
+      shutdownWork,
+      new Promise((resolve) => {
+        budgetTimer = setTimeout(resolve, 750);
+        budgetTimer.unref?.();
+      }),
+    ]);
+    if (budgetTimer) clearTimeout(budgetTimer);
+    try {
+      store.close();
+    } catch {
+      // ignore
+    }
   };
 }

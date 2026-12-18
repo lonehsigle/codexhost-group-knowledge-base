@@ -348,7 +348,8 @@ export async function mount(root, api) {
 
   const state = {
     locale: api.locale || "zh-CN",
-    colorScheme: api.colorScheme || "light",
+    colorScheme: api.colorScheme === "dark" ? "dark" : "light",
+    hostTarget: api.hostTarget || "desktop",
     tab: "kbs", // kbs | rooms | hitTest | models | mcp
     overview: null,
     selectedKbId: null,
@@ -517,8 +518,35 @@ export async function mount(root, api) {
   let disposed = false;
   let toastTimer = null;
   let assistPollTimer = null;
+  let hostRefreshTimer = null;
 
   const t = (key) => createTranslator(state.locale)(key);
+
+  function syncHostAttributes() {
+    const scheme = state.colorScheme === "dark" ? "dark" : "light";
+    try {
+      if (root instanceof HTMLElement) {
+        root.setAttribute("data-color-scheme", scheme);
+        root.setAttribute("data-host-target", state.hostTarget);
+        root.style.colorScheme = scheme;
+      } else if (root?.host instanceof HTMLElement) {
+        root.host.setAttribute("data-color-scheme", scheme);
+        root.host.setAttribute("data-host-target", state.hostTarget);
+        root.host.style.colorScheme = scheme;
+      }
+    } catch {
+      // ignore read-only host containers
+    }
+  }
+
+  function scheduleSilentHostRefresh() {
+    if (disposed) return;
+    if (hostRefreshTimer) clearTimeout(hostRefreshTimer);
+    hostRefreshTimer = setTimeout(() => {
+      hostRefreshTimer = null;
+      if (!disposed) void refreshOverview({ reloadDocs: false });
+    }, 180);
+  }
 
   function showToast(msg) {
     if (disposed) return;
@@ -2875,6 +2903,11 @@ export async function mount(root, api) {
                     : ""
                 }
                 ${
+                  job?.threadId && typeof api.navigate?.openThread === "function"
+                    ? `<button type="button" class="ekb-btn ekb-btn-sm" data-action="open-assist-thread" data-thread-id="${escapeHtml(job.threadId)}">${escapeHtml(t("assist.openThread"))}</button>`
+                    : ""
+                }
+                ${
                   job?.deepLink
                     ? `<button type="button" class="ekb-btn ekb-btn-sm" data-copy-text="${escapeHtml(job.deepLink)}">复制会话深链</button>`
                     : ""
@@ -3444,8 +3477,9 @@ export async function mount(root, api) {
               ? renderModelsTab()
               : renderMcpTab();
 
+    syncHostAttributes();
     root.innerHTML = `
-      <div class="ekb-root" data-ekb-theme="${escapeHtml(state.colorScheme)}">
+      <div class="ekb-root" data-ekb-theme="${escapeHtml(state.colorScheme)}" data-color-scheme="${escapeHtml(state.colorScheme)}" data-host-target="${escapeHtml(state.hostTarget)}">
         <div class="ekb-shell">
           ${renderTopBar()}
           ${
@@ -3859,6 +3893,15 @@ export async function mount(root, api) {
             scheduleAssistPoll(job.jobId);
           } catch (err) {
             setError(err);
+          }
+        } else if (act === "open-assist-thread") {
+          const threadId = el.getAttribute("data-thread-id") || state.assistJob?.threadId || "";
+          if (threadId && typeof api.navigate?.openThread === "function") {
+            try {
+              await api.navigate.openThread(threadId);
+            } catch (err) {
+              setError(err);
+            }
           }
         } else if (act === "cancel-assist") {
           if (state.assistJob?.jobId) {
@@ -5019,12 +5062,15 @@ export async function mount(root, api) {
     });
   }
 
-  // Keyboard shortcuts: "/" focuses search input, "Escape" closes active drawers
+  // Keyboard shortcuts: "/" focuses search input, "Escape" closes active drawers without dismissing CodexHost v0.49+ standalone main panel
   const ownerDoc = root.ownerDocument || document;
   const onKeyDown = (e) => {
     if (disposed) return;
     if (e.key === "Escape") {
       if (state.detailDoc || state.importOpen || state.memoryDrawerOpen || state.taskDrawerOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         if (state.importOpen && state.importMode === "quick") syncQuickDraftFromDom();
         state.detailDoc = null;
         state.detailEditDraft = null;
@@ -5032,6 +5078,17 @@ export async function mount(root, api) {
         state.memoryDrawerOpen = false;
         state.taskDrawerOpen = false;
         render();
+        return;
+      }
+      if (state.showNewKbForm || state.editingKbId || state.importKbJsonOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        state.showNewKbForm = false;
+        state.editingKbId = null;
+        state.importKbJsonOpen = false;
+        render();
+        return;
       }
       return;
     }
@@ -5050,28 +5107,39 @@ export async function mount(root, api) {
       }
     }
   };
-  ownerDoc.addEventListener("keydown", onKeyDown);
+  ownerDoc.addEventListener("keydown", onKeyDown, true);
 
-  // Subscribe to host locale / theme updates
+  // Subscribe to host locale / theme / settings / groups updates
   const stopLocale = api.onLocaleChange?.((next) => {
     state.locale = next || "zh-CN";
     render();
   });
   const stopScheme = api.onColorSchemeChange?.((next) => {
-    state.colorScheme = next || "light";
+    state.colorScheme = next === "dark" ? "dark" : "light";
+    syncHostAttributes();
     render();
   });
+  const stopStorage = api.storage?.onChange?.(() => {
+    scheduleSilentHostRefresh();
+  });
+  const stopGroups = api.onGroupsChange?.(() => {
+    scheduleSilentHostRefresh();
+  });
 
+  syncHostAttributes();
   render();
   await refreshOverview();
 
   return () => {
     disposed = true;
-    ownerDoc.removeEventListener("keydown", onKeyDown);
+    ownerDoc.removeEventListener("keydown", onKeyDown, true);
     stopAssistPolling();
     if (toastTimer) clearTimeout(toastTimer);
+    if (hostRefreshTimer) clearTimeout(hostRefreshTimer);
     stopLocale?.();
     stopScheme?.();
+    stopStorage?.();
+    stopGroups?.();
     root.replaceChildren();
   };
 }

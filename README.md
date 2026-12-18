@@ -9,7 +9,9 @@
 - 借鉴 [OpenViking](https://github.com/volcengine/OpenViking) 与 [Basic Memory](https://github.com/basicmachines-co/basic-memory)：分层外脑按需展开（L0 摘要 → L1 大纲目录 → L2 原文行段）、**`[[wikilinks]]` 双向知识图谱**（正向引用 / 反向链接 / 相关文档）与**修订历史无损回滚**；
 - 借鉴 [mcp-memory-service](https://github.com/doobidoo/mcp-memory-service)：**知识缺口雷达（Search Gaps）自动闭环**、写入防重保护与无密钥便携 JSON 备份。
 
-## 核心特性（v1.3.0）
+## 核心特性（v1.4.0）
+
+> **v1.4.0 全面适配 CodexHost `v0.49.0`（兼容 `v0.45–v0.49+` 及更早版本平滑降级）**：后端接入严格 JSON 清洗、2 MiB IPC 载荷保护与 `<1s` 快速关停；群聊模型升级支持 `formerThreadIds` 四级历史席位反查、前缀 `roomId`/`threadId` 解析与远端镜像群/Peer 隔离；会话协助内置 23+ 款最新 Harness 并接入有界并发 `ctx.harnesses.describe`；CH Web 全面支持 `watchGroups` 热刷新、`openMain` 快捷进管理台、`openThread` 原生跳转、`data-cx-color-scheme`/`--cx-page-*` 亮暗主题同步、右侧栏动态缺口标题、`v0.49` 独立主面板 `Escape` 捕获防误关，以及兄弟插件单扩展隔离下的右侧 Strip 兜底跳转；打包门禁与官方 `hostExtensionManifestV2Schema` 完全对齐。
 
 > **v1.3.0 与群聊任务看板（[`codexhost-group-task-board`](https://github.com/lonehsigle/codexhost-group-task-board)）友好协同、按群临时协作暂存区与单装无损降级**：同时安装本插件与任务看板时自动打通「任务执行 WIP 暂存 → 独立拷贝转正/交付沉淀入外脑 → 群聊上下文分层联查 → 知识缺口一键派单」完整闭环，并与 `group-memory` / `group-task-board` 三方群共享记忆逐字节零冲突共存；**仅安装本插件时自动无损降级**，零创建暂存目录、隐藏所有联动入口，检索、MCP 与协议保持纯净零额外开销。
 
@@ -104,8 +106,8 @@
 需要 Node.js 22.5+（内置 `node:sqlite`），无第三方依赖：
 
 ```bash
-npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、左侧栏样式守卫、BM25+向量/重排与 MCP 隔离全套 25 项测试
-npm run pack    # 校验版本、样式同步守卫、市场体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.3.2.zip
+npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、CodexHost v0.49+ 专项适配、BM25+向量/重排与 MCP 隔离全套 29 项测试
+npm run pack    # 校验 v0.49 Manifest Schema、样式同步守卫、体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.4.0.zip
 npm run preview # 启动本地交互预览（内置模拟 group-memory、group-task-board 看板与本地 mock MCP、示例文件夹与三方群共享记忆）
 ```
 

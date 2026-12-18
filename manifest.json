@@ -5,7 +5,7 @@
     "en": "External Brain Knowledge Base (MCP)",
     "zh-CN": "外脑知识库 (MCP)"
   },
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": {
     "en": "Standalone MCP External Brain for CodexHost Group Chat: zero-parse PDF/Markdown & folder/archive indexing, seamless collaboration with Group Memory and Group Task Board (lazy task staging workspace, deliverable promotion, room-scoped joint task recall, one-click gap dispatch, three-way shared-memory coexistence) with 100% zero-loss solo fallback.",
     "zh-CN": "面向 CodexHost 群聊的独立 MCP 外脑知识库：支持本机文件夹挂载/压缩包开箱即用，与群记忆（group-memory）及群聊任务看板（group-task-board）深度联动提效（按群懒创建临时协作暂存区、交付产物一键沉淀、同群任务联查、知识缺口一键派单、三方群共享记忆无冲突共存），单装时自动零损耗无损降级。"

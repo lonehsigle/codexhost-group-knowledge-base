@@ -142,22 +142,33 @@ export function normalizeGapQuery(raw) {
     .slice(0, 200);
 }
 
-export function toJsonSafe(value) {
+export function toJsonSafe(value, seen = new WeakSet()) {
   if (value === null || value === undefined) return null;
+  if (typeof value === "function" || typeof value === "symbol") return undefined;
   if (typeof value === "bigint") return Number(value);
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (Array.isArray(value)) return value.map(toJsonSafe);
+  if (typeof value !== "object") return value;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
   if (value instanceof Uint8Array || Buffer.isBuffer(value)) return undefined;
-  if (typeof value === "object") {
+  if (seen.has(value)) return null;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => {
+        const converted = toJsonSafe(item, seen);
+        return converted === undefined ? null : converted;
+      });
+    }
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-      const converted = toJsonSafe(v);
+      const converted = toJsonSafe(v, seen);
       if (converted !== undefined) out[k] = converted;
     }
     return out;
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
 export async function atomicWriteText(targetPath, content, mode = 0o644) {

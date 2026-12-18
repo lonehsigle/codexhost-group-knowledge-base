@@ -2,7 +2,13 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "./retrieval.mjs";
-import { findGroupRoomByThreadId, getGroupRoom, listGroupRooms } from "./rooms.mjs";
+import {
+  extractGroupRoomId,
+  extractThreadId,
+  findGroupRoomByThreadId,
+  getGroupRoom,
+  listGroupRooms,
+} from "./rooms.mjs";
 import {
   MAX_STAGING_FILE_BYTES,
   MAX_STAGING_ROOM_BYTES,
@@ -457,7 +463,7 @@ function parseScopedRoute(pathname) {
   if (roomMatch) {
     const decoded = safeDecodeUriSegment(roomMatch[1]);
     if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
-    return { kind: "mcp", scopeType: "room", scopeId: decoded.toLowerCase() };
+    return { kind: "mcp", scopeType: "room", scopeId: extractGroupRoomId(decoded).toLowerCase() };
   }
   const kbMatch = /^\/mcp\/kb\/([^/]+)\/?$/u.exec(pathname);
   if (kbMatch) {
@@ -472,7 +478,7 @@ function parseScopedRoute(pathname) {
   if (sseRoomMatch) {
     const decoded = safeDecodeUriSegment(sseRoomMatch[1]);
     if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
-    return { kind: "sse", scopeType: "room", scopeId: decoded.toLowerCase() };
+    return { kind: "sse", scopeType: "room", scopeId: extractGroupRoomId(decoded).toLowerCase() };
   }
   const sseKbMatch = /^\/sse\/kb\/([^/]+)\/?$/u.exec(pathname);
   if (sseKbMatch) {
@@ -493,7 +499,7 @@ function parseScopedRoute(pathname) {
   if (queryRoomMatch) {
     const decoded = safeDecodeUriSegment(queryRoomMatch[1]);
     if (decoded === null) return { kind: "bad_request", scopeType: "all", scopeId: null };
-    return { kind: "query", scopeType: "room", scopeId: decoded.toLowerCase() };
+    return { kind: "query", scopeType: "room", scopeId: extractGroupRoomId(decoded).toLowerCase() };
   }
   const queryKbMatch = /^\/query\/kb\/([^/]+)\/?$/u.exec(pathname);
   if (queryKbMatch) {
@@ -1040,22 +1046,25 @@ export class McpKnowledgeServer {
     if (routeScope.scopeType === "kb" && routeScope.scopeId) {
       const kb = this.store.getKnowledgeBase(routeScope.scopeId);
       if (!kb || kb.isStaging) throw new Error(`Scoped knowledge base '${routeScope.scopeId}' not found`);
-      return { roomId: null, room: null, kbs: [kb], hardScoped: true };
+      return { roomId: null, room: null, kbs: [kb], hardScoped: true, matchedFormerThread: false };
     }
 
     let roomId =
       routeScope.scopeType === "room" && routeScope.scopeId
-        ? routeScope.scopeId
+        ? extractGroupRoomId(routeScope.scopeId).toLowerCase()
         : typeof args.roomId === "string" && args.roomId.trim()
-          ? args.roomId.trim().toLowerCase()
+          ? extractGroupRoomId(args.roomId).toLowerCase()
           : null;
     let room = null;
+    let matchedFormerThread = false;
 
-    if (!roomId && this.hostDataDir && typeof args.threadId === "string" && args.threadId.trim()) {
-      const found = await findGroupRoomByThreadId(this.hostDataDir, args.threadId.trim());
+    const normalizedThreadId = typeof args.threadId === "string" ? extractThreadId(args.threadId) : "";
+    if (!roomId && this.hostDataDir && normalizedThreadId) {
+      const found = await findGroupRoomByThreadId(this.hostDataDir, normalizedThreadId);
       if (found) {
         roomId = found.room.roomId;
         room = found.room;
+        matchedFormerThread = found.matchedFormerThread === true;
       }
     } else if (roomId && this.hostDataDir) {
       room = await getGroupRoom(this.hostDataDir, roomId);
@@ -1079,6 +1088,7 @@ export class McpKnowledgeServer {
       room,
       kbs,
       hardScoped: routeScope.scopeType !== "all",
+      matchedFormerThread,
     };
   }
 
@@ -1111,7 +1121,7 @@ export class McpKnowledgeServer {
 
     try {
       if (name === "kb_list") {
-        const { roomId, room, kbs } = await this.#resolveVisibleScope(args, routeScope);
+        const { roomId, room, kbs, matchedFormerThread } = await this.#resolveVisibleScope(args, routeScope);
         const defaultEmb = this.store.getDefaultModelProfile("embedding");
         const defaultRerank = this.store.getDefaultModelProfile("rerank");
         const summaryLines = [
@@ -1128,6 +1138,7 @@ export class McpKnowledgeServer {
           structuredContent: toJsonSafe({
             roomId,
             roomTitle: room?.title || null,
+            ...(matchedFormerThread ? { matchedFormerThread: true } : {}),
             mode: defaultEmb ? "hybrid" : "index",
             embeddingModel: defaultEmb?.modelName || null,
             rerankModel: defaultRerank?.modelName || null,
@@ -1140,7 +1151,7 @@ export class McpKnowledgeServer {
       if (name === "kb_search") {
         const query = String(args.query ?? "").trim();
         if (!query) return fail("query is required");
-        const { roomId, room, kbs } = await this.#resolveVisibleScope(args, routeScope);
+        const { roomId, room, kbs, matchedFormerThread } = await this.#resolveVisibleScope(args, routeScope);
         const result = await searchKnowledgeBases(this.store, {
           query,
           kbIds: kbs.map((k) => k.id),
@@ -1165,7 +1176,11 @@ export class McpKnowledgeServer {
         });
         return {
           content: [{ type: "text", text: formatSearchHitsMarkdown(result) }],
-          structuredContent: toJsonSafe({ roomId, ...result }),
+          structuredContent: toJsonSafe({
+            roomId,
+            ...(matchedFormerThread ? { matchedFormerThread: true } : {}),
+            ...result,
+          }),
         };
       }
 
@@ -1539,7 +1554,7 @@ export class McpKnowledgeServer {
           routeScope.scopeType === "room" &&
           typeof args.roomId === "string" &&
           args.roomId.trim() &&
-          args.roomId.trim().toLowerCase() !== routeScope.scopeId
+          extractGroupRoomId(args.roomId).toLowerCase() !== routeScope.scopeId
         ) {
           return fail(`Cross-room staging access denied: endpoint is locked to room '${routeScope.scopeId}'.`);
         }

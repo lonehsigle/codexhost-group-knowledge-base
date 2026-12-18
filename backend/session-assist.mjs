@@ -21,20 +21,49 @@ const MAX_SESSION_DURATION_MS = 10 * 60_000;
 const JOB_TTL_MS = 45 * 60_000;
 const MAX_STORED_JOBS = 25;
 
-const KNOWN_HARNESS_LABELS = {
+const MAX_HARNESS_DESCRIBE_CONCURRENCY = 6;
+const HARNESS_DESCRIBE_TIMEOUT_MS = 1_500;
+
+export const KNOWN_HARNESS_LABELS = {
   codex: "Codex",
   claude: "Claude Code",
   "claude-code": "Claude Code",
   opencode: "OpenCode",
   deepseek: "DeepSeek",
+  dsh: "DeepSeek Harness",
   pi: "Pi",
   omp: "OMP",
   zcode: "ZCode",
   gemini: "Gemini CLI",
+  "gemini-cli": "Gemini CLI",
   hermes: "Hermes",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  "cursor-cli": "Cursor CLI",
+  kimi: "Kimi",
+  "kimi-code": "Kimi Code",
+  kiro: "Kiro",
+  "kiro-cli": "Kiro CLI",
+  minimax: "MiniMax",
+  "minimax-code": "MiniMax Code",
+  doubao: "Doubao",
+  workbuddy: "WorkBuddy",
+  "workbuddy-cn": "WorkBuddy CN",
+  qoder: "Qoder",
+  qwen: "Qwen",
+  "qwen-code": "Qwen Code",
+  copilot: "GitHub Copilot",
+  grok: "Grok",
+  roo: "Roo Code",
+  aider: "Aider",
+  cline: "Cline",
+  windsurf: "Windsurf",
+  trae: "Trae",
+  amp: "Amp",
+  goose: "Goose",
 };
 
-function formatHarnessLabel(id) {
+export function formatHarnessLabel(id) {
   const key = String(id ?? "").trim();
   if (!key) return "CodexHost";
   if (KNOWN_HARNESS_LABELS[key.toLowerCase()]) return KNOWN_HARNESS_LABELS[key.toLowerCase()];
@@ -43,6 +72,22 @@ function formatHarnessLabel(id) {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ");
+}
+
+async function runBoundedPool(items, concurrency, worker) {
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  const results = new Array(items.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
 }
 
 function resolveCandidateCodexHostDirs({ dataDir, home = os.homedir(), codexHostDataDir = "", env = process.env }) {
@@ -409,6 +454,7 @@ export class SessionAssistManager {
     codexHostDataDir = "",
     env = process.env,
     fetchImpl = fetch,
+    describeHarness = null,
   }) {
     this.dataDir = dataDir;
     this.home = home;
@@ -416,11 +462,50 @@ export class SessionAssistManager {
     this.codexHostDataDir = codexHostDataDir;
     this.env = env;
     this.fetchImpl = fetchImpl;
+    this.describeHarness = typeof describeHarness === "function" ? describeHarness : null;
+    this.harnessMetaCache = new Map();
     this.preferredHarnessId = "";
     this.ephemeralWorkDir = "";
     this.workDirPromise = null;
     this.infoCache = null;
     this.jobs = new Map();
+  }
+
+  async #resolveHarnessEntry(id) {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId) return { id: "", name: "CodexHost" };
+    const cached = this.harnessMetaCache.get(cleanId);
+    if (cached) return cached;
+    let entry = { id: cleanId, name: formatHarnessLabel(cleanId) };
+    if (this.describeHarness) {
+      let timer;
+      try {
+        const described = await Promise.race([
+          Promise.resolve(this.describeHarness(cleanId)),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("describe timeout")), HARNESS_DESCRIBE_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+        const name =
+          typeof described?.name === "string" && described.name.trim()
+            ? described.name.trim()
+            : typeof described?.displayName === "string" && described.displayName.trim()
+              ? described.displayName.trim()
+              : typeof described?.label === "string" && described.label.trim()
+                ? described.label.trim()
+                : "";
+        if (name) {
+          entry = { id: cleanId, name };
+        }
+      } catch {
+        // Gracefully fall back to static label map on older hosts or timeout
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    this.harnessMetaCache.set(cleanId, entry);
+    return entry;
   }
 
   async #getConnection() {
@@ -489,7 +574,10 @@ export class SessionAssistManager {
         fetchImpl: this.fetchImpl,
       });
       const ids = [...new Set((Array.isArray(res?.harnesses) ? res.harnesses : []).map((x) => String(x || "").trim()).filter(Boolean))];
-      const harnesses = ids.map((id) => ({ id, name: formatHarnessLabel(id) }));
+      // Bounded concurrency (<= 6) respects CodexHost backend harness lane limit (16)
+      const harnesses = await runBoundedPool(ids, MAX_HARNESS_DESCRIBE_CONCURRENCY, (id) =>
+        this.#resolveHarnessEntry(id),
+      );
       const defaultHarnessId =
         (this.preferredHarnessId && ids.includes(this.preferredHarnessId) && this.preferredHarnessId) ||
         (ids.includes("codex") ? "codex" : ids[0] || "");
@@ -580,14 +668,16 @@ export class SessionAssistManager {
     const threadId = String(started?.threadId ?? "").trim();
     if (!threadId) throw new Error("CodexHost session started without returning a threadId");
 
+    const resolvedHarnessId = String(started?.harnessId || chosenId);
+    const harnessEntry = await this.#resolveHarnessEntry(resolvedHarnessId);
     const now = Date.now();
     const job = {
       id: jobId,
       state: "running",
       threadStatus: String(started?.status || "running"),
       threadId,
-      harnessId: String(started?.harnessId || chosenId),
-      harnessName: formatHarnessLabel(started?.harnessId || chosenId),
+      harnessId: resolvedHarnessId,
+      harnessName: harnessEntry.name,
       deepLink: String(started?.deepLink || `codex://threads/${threadId}`),
       progress: "",
       files,
@@ -688,7 +778,7 @@ export class SessionAssistManager {
     return this.#serializeJob(job);
   }
 
-  async cancel({ jobId } = {}) {
+  async cancel({ jobId, timeoutMs = 8000 } = {}) {
     const job = this.jobs.get(String(jobId ?? "").trim());
     if (!job) return { cancelled: true };
     const wasRunning = job.state === "running";
@@ -698,7 +788,7 @@ export class SessionAssistManager {
       const conn = (await this.#getConnection()) || job.connection;
       if (conn) {
         await postCodexHostJson(conn, "/v1/thread/cancel", { threadId: job.threadId }, {
-          timeoutMs: 8000,
+          timeoutMs,
           fetchImpl: this.fetchImpl,
         }).catch(() => {});
       }
@@ -706,12 +796,22 @@ export class SessionAssistManager {
     return { cancelled: true, job: this.#serializeJob(job) };
   }
 
-  async dispose() {
+  async dispose({ timeoutMs = 450 } = {}) {
     const pending = [];
     for (const job of this.jobs.values()) {
-      if (job.state === "running") pending.push(this.cancel({ jobId: job.id }).catch(() => {}));
+      if (job.state === "running") pending.push(this.cancel({ jobId: job.id, timeoutMs }).catch(() => {}));
     }
-    await Promise.allSettled(pending);
+    if (pending.length) {
+      let timer;
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
     this.jobs.clear();
     if (this.ephemeralWorkDir) {
       await rm(this.ephemeralWorkDir, { recursive: true, force: true }).catch(() => {});
