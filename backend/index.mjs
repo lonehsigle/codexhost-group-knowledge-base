@@ -1,6 +1,15 @@
 import { watch } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  artifactOriginKey,
+  buildArtifactOriginMarker,
+  isManagedWorktreePath,
+  managedWorktreeRoots,
+  normalizeComparablePath,
+  regularFileSize,
+  resolveRelativeArtifact,
+} from "./artifact-paths.mjs";
 import { TEXT_EXTENSIONS } from "./chunker.mjs";
 import {
   MCP_TASK_STAGING_TOOL_DEFINITION,
@@ -30,7 +39,7 @@ import {
 } from "./rooms.mjs";
 import { SessionAssistManager } from "./session-assist.mjs";
 import { buildStdioBridgeScript } from "./stdio-bridge-template.mjs";
-import { atomicWriteText, KnowledgeBaseStore, toJsonSafe } from "./store.mjs";
+import { atomicWriteText, KnowledgeBaseStore, MAX_UPLOAD_BYTES, toJsonSafe } from "./store.mjs";
 import {
   buildTaskBoardGapFallbackPrompt,
   buildTaskOriginMarker,
@@ -139,12 +148,23 @@ function publicSettings(s) {
   };
 }
 
+/** Build the `ctx.windows.showHost` route that opens one session in the CodexHost Desktop Shell. */
+export function buildHostSessionRoute(threadId) {
+  const clean = extractThreadId(threadId);
+  if (!clean || /[\x00-\x1f\x7f\s\\]/u.test(clean)) throw new Error("Invalid threadId for host navigation");
+  const route = `/?session=${encodeURIComponent(clean)}`;
+  if (route.length > 2048) throw new Error("Host navigation route exceeds maximum length");
+  return route;
+}
+
 export async function activate(ctx) {
   const hostDataDir = resolveHostDataDir(ctx.dataDir);
   const store = new KnowledgeBaseStore(ctx.dataDir);
   const groupMemoryBridge = new GroupMemoryBridge({ hostDataDir });
   const taskBoardBridge = new TaskBoardBridge({ hostDataDir });
   const mcp = new McpKnowledgeServer({ store, hostDataDir, groupMemoryBridge, taskBoardBridge });
+  const canOpenHostSession =
+    ctx?.windows?.available === true && typeof ctx.windows.showHost === "function";
   const describeHarness =
     typeof ctx?.harnesses?.describe === "function" ? (id) => ctx.harnesses.describe(id) : null;
   const assist = new SessionAssistManager({
@@ -402,6 +422,7 @@ export async function activate(ctx) {
       models,
       modelPresets: MODEL_PROVIDER_PRESETS,
       assist: assistInfo,
+      canOpenHostSession,
       memoryBridge,
       taskBoardBridge: taskBoardStatus,
       mcp: mcp.getStatus(),
@@ -1177,6 +1198,8 @@ export async function activate(ctx) {
     const idx = collectExistingKbTaskIndex(store);
     const createdDocs = [];
     let skippedCount = 0;
+    const worktreeRoots = managedWorktreeRoots(hostDataDir);
+    const roomById = new Map((await listGroupRooms(hostDataDir).catch(() => [])).map((r) => [r.roomId, r]));
 
     for (const item of items) {
       const roomId = String(item.roomId || item.scopeId || "").trim().toLowerCase();
@@ -1193,20 +1216,28 @@ export async function activate(ctx) {
       const artifacts = Array.isArray(item.artifacts) ? item.artifacts.filter((a) => a && a.path) : [];
       const artifactDocsForTask = [];
 
-      // 1. Index each deliverable artifact as zero-copy file_ref / url card (skip duplicates)
+      // 1. Index each deliverable artifact (skip duplicates): zero-copy file_ref / url card, or a real
+      //    copy when the file sits in a managed worktree that CodexHost v0.56+ can delete in one click.
       for (const art of artifacts) {
         const artPath = String(art.path || "").trim();
         if (!artPath) continue;
         const isUrl = /^https?:\/\//iu.test(artPath);
-        const normKey = isUrl
-          ? artPath.toLowerCase()
-          : path.isAbsolute(artPath)
-            ? path.resolve(artPath).replace(/\\/gu, "/").toLowerCase()
-            : artPath.replace(/\\/gu, "/").toLowerCase();
-        if (p.skipExisting !== false && idx.existingPaths.has(normKey)) {
+        const isRelative = !isUrl && !path.isAbsolute(artPath);
+        const sourcePath =
+          (isRelative && resolveRelativeArtifact(artPath, roomById.get(roomId), item.assigneeMemberId)) || artPath;
+        const originKey = artifactOriginKey(roomId, artPath);
+        if (
+          p.skipExisting !== false &&
+          [originKey, normalizeComparablePath(artPath), normalizeComparablePath(sourcePath)].some((key) =>
+            idx.existingPaths.has(key),
+          )
+        ) {
           skippedCount += 1;
           continue;
         }
+        const inWorktree = !isUrl && isManagedWorktreePath(sourcePath, worktreeRoots);
+        const fileSize = inWorktree ? regularFileSize(sourcePath) : -1;
+        const copyToVault = fileSize >= 0 && fileSize <= MAX_UPLOAD_BYTES;
         const fileName = isUrl ? artPath : path.basename(artPath);
         const cardTitle = art.label ? `${art.label}（#${shortId}）` : `${fileName}${shortId ? `（#${shortId}）` : ""}`;
         const summary = [
@@ -1221,6 +1252,13 @@ export async function activate(ctx) {
           `任务标题：${taskTitle}`,
           item.assignee ? `负责人：${item.assignee}` : "",
           item.progressNote ? `进展说明：${item.progressNote}` : "",
+          copyToVault ? `原文件：${sourcePath}（位于 CodexHost 托管 worktree，已独立拷贝留存）` : "",
+          inWorktree && !copyToVault
+            ? "注意：原文件位于 CodexHost 托管 worktree，清理 worktree 后此引用会失效"
+            : "",
+          copyToVault || sourcePath !== artPath
+            ? `产物来源：${buildArtifactOriginMarker(roomId, artPath)}`
+            : "",
           item.detail ? `\n### 任务总结\n${String(item.detail).slice(0, 2000)}` : "",
         ]
           .filter(Boolean)
@@ -1228,8 +1266,14 @@ export async function activate(ctx) {
 
         const doc = await store.createDocumentIndex({
           kbId: kb.id,
-          sourceType: isUrl ? "url" : "file_ref",
-          filePath: artPath,
+          ...(copyToVault
+            ? {
+                upload: {
+                  fileName: path.basename(sourcePath),
+                  base64Data: (await readFile(sourcePath)).toString("base64"),
+                },
+              }
+            : { sourceType: isUrl ? "url" : "file_ref", filePath: sourcePath }),
           title: cardTitle,
           summary: summary.slice(0, 500),
           problems: [taskTitle, `${taskTitle} 交付文档在哪里？`].filter(Boolean),
@@ -1237,7 +1281,7 @@ export async function activate(ctx) {
           notes,
           createdBy: "task-board-promote",
         });
-        idx.existingPaths.add(normKey);
+        idx.existingPaths.add(originKey);
         artifactDocsForTask.push(doc);
         createdDocs.push(doc);
       }
@@ -1622,6 +1666,11 @@ export async function activate(ctx) {
       followUpInstruction: p.followUpInstruction || "",
     });
     return toJsonSafe(job);
+  });
+  registerHandler("host.openSession", async (params) => {
+    if (!canOpenHostSession) throw new Error("当前宿主不支持从插件打开会话");
+    await ctx.windows.showHost(buildHostSessionRoute(params?.threadId));
+    return { opened: true };
   });
   registerHandler("assist.poll", async (params) => toJsonSafe(await assist.poll({ jobId: params?.jobId })));
   registerHandler("assist.cancel", async (params) => toJsonSafe(await assist.cancel({ jobId: params?.jobId })));

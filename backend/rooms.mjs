@@ -96,6 +96,7 @@ function normalizeMember(raw) {
     formerThreadIds,
     harnessId: typeof raw.harnessId === "string" ? raw.harnessId : null,
     status,
+    cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
     roleSlug: typeof raw.roleSlug === "string" ? raw.roleSlug : null,
     roleName,
   };
@@ -132,6 +133,10 @@ function normalizeRoom(raw, expectedId) {
     roomId,
     title,
     defaultCwd: typeof raw.defaultCwd === "string" ? raw.defaultCwd : null,
+    workspaceDirs: [
+      raw.projectlessWorkspace?.outputDirectory,
+      raw.projectlessWorkspace?.workspaceRoot,
+    ].filter((dir) => typeof dir === "string" && dir.trim()),
     pinned: raw.pinned === true,
     relayPaused: raw.relayPaused === true,
     lastSeq: Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0 ? raw.lastSeq : 0,

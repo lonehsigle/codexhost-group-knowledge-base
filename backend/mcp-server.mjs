@@ -1,6 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { isManagedWorktreePath, managedWorktreeRoots } from "./artifact-paths.mjs";
 import { embedDocument, formatSearchHitsMarkdown, searchKnowledgeBases } from "./retrieval.mjs";
 import {
   extractGroupRoomId,
@@ -1042,6 +1043,11 @@ export class McpKnowledgeServer {
    * Resolves effective roomId and visible Knowledge Bases respecting hard route scoping
    * (`/mcp/room/:roomId`, `/mcp/kb/:slug`) as well as tool arguments (`roomId`, `threadId`, `kb`).
    */
+  #worktreePathWarning(filePath) {
+    if (!isManagedWorktreePath(filePath, managedWorktreeRoots(this.hostDataDir))) return "";
+    return "\n⚠️ This path is inside a CodexHost-managed Git worktree and disappears when the worktree is cleaned up. After merging, update the card with the path in the main repository.";
+  }
+
   async #resolveVisibleScope(args = {}, routeScope = { scopeType: "all", scopeId: null }) {
     if (routeScope.scopeType === "kb" && routeScope.scopeId) {
       const kb = this.store.getKnowledgeBase(routeScope.scopeId);
@@ -1394,7 +1400,7 @@ export class McpKnowledgeServer {
             content: [
               {
                 type: "text",
-                text: `Updated External Brain index [${updated.shortId}] **${updated.title}** (v${updated.version}) in '${kb.name}'.`,
+                text: `Updated External Brain index [${updated.shortId}] **${updated.title}** (v${updated.version}) in '${kb.name}'.${this.#worktreePathWarning(args.filePath)}`,
               },
             ],
             structuredContent: toJsonSafe({ action: "updated", document: updated }),
@@ -1473,7 +1479,7 @@ export class McpKnowledgeServer {
           content: [
             {
               type: "text",
-              text: `Created External Brain index [${fresh.shortId}] **${fresh.title}** in '${targetKb.name}' (parseMode=${fresh.parseMode}).`,
+              text: `Created External Brain index [${fresh.shortId}] **${fresh.title}** in '${targetKb.name}' (parseMode=${fresh.parseMode}).${this.#worktreePathWarning(args.filePath)}`,
             },
           ],
           structuredContent: toJsonSafe({ action: "created", kbSlug: targetKb.slug, document: fresh }),

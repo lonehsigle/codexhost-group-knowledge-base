@@ -12,7 +12,7 @@ const pkgDir = path.join(distDir, "package");
 const manifest = JSON.parse(readFileSync(path.join(root, "manifest.json"), "utf8"));
 const pkgJson = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 
-// Align strictly with CodexHost v0.49+ hostExtensionManifestV2Schema & host-extension-package.ts
+// Align strictly with CodexHost v0.49–v0.56 hostExtensionManifestV2Schema & host-extension-package.ts
 const EXT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/iu;
 const PACKAGE_INDEX_NAME = ".host-extension-generation.json";
@@ -105,6 +105,11 @@ checkLocalizedTextLength("name", manifest.name, 128, 1);
 if (manifest.description !== undefined) checkLocalizedTextLength("description", manifest.description, 4096, 0);
 if (manifest.details !== undefined) checkLocalizedTextLength("details", manifest.details, 16384, 0);
 if (manifest.page?.title !== undefined) checkLocalizedTextLength("page.title", manifest.page.title, 128, 1);
+
+// Hosts before v0.50 validate manifests strictly and reject the whole package on this field.
+if (manifest.permissions !== undefined) {
+  throw new Error("manifest.permissions would make the extension uninstallable on CodexHost < v0.50");
+}
 
 if (Array.isArray(manifest.screenshots) && manifest.screenshots.length > 4) {
   throw new Error(`Too many screenshots: ${manifest.screenshots.length} (max 4)`);
@@ -297,5 +302,5 @@ if (totalScreenshotsBytes > MAX_TOTAL_SCREENSHOTS_BYTES) {
 
 const zipSha256 = createHash("sha256").update(readFileSync(zipPath)).digest("hex");
 console.log(
-  `Packed ${zipPath} (${zipSize} bytes, ${packagedFileCount} files, icon ${iconSize} bytes, sha256=${zipSha256}, static scan & v0.49 package schema OK)`,
+  `Packed ${zipPath} (${zipSize} bytes, ${packagedFileCount} files, icon ${iconSize} bytes, sha256=${zipSha256}, static scan & v0.56 package schema OK)`,
 );

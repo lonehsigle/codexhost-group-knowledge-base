@@ -11,6 +11,7 @@ import {
   readGroupSharedMemory,
   writeGroupSharedMemory,
 } from "../shared/format.mjs";
+import { resolveOpenThread } from "../shared/host-navigation.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 
 const MEMORY_KIND_ZH = {
@@ -345,6 +346,9 @@ function scopeLabel(scope, t) {
 export async function mount(root, api) {
   const invoke = (method, params) =>
     api.backend.invoke(method, params === undefined ? undefined : cleanJson(params));
+
+  const getOpenThread = () =>
+    resolveOpenThread({ api, invoke, canOpenHostSession: state.overview?.canOpenHostSession === true });
 
   const state = {
     locale: api.locale || "zh-CN",
@@ -1176,6 +1180,20 @@ export async function mount(root, api) {
   }
 
   // -------------------- Rendering Helpers --------------------
+
+  function renderAssistQuestions(job) {
+    const questions = (job.pendingQuestions || []).filter((q) => q.prompt);
+    return `
+      <div data-assist-needs-input>
+        <div>${escapeHtml(t("assist.needsInput"))}</div>
+        ${questions
+          .map(
+            (q) =>
+              `<div class="ekb-hint">• ${escapeHtml(q.prompt)}${q.options?.length ? `（${escapeHtml(q.options.join(" / "))}）` : ""}</div>`,
+          )
+          .join("")}
+      </div>`;
+  }
 
   function renderTopBar() {
     const ov = state.overview;
@@ -2903,7 +2921,7 @@ export async function mount(root, api) {
                     : ""
                 }
                 ${
-                  job?.threadId && typeof api.navigate?.openThread === "function"
+                  job?.threadId && getOpenThread()
                     ? `<button type="button" class="ekb-btn ekb-btn-sm" data-action="open-assist-thread" data-thread-id="${escapeHtml(job.threadId)}">${escapeHtml(t("assist.openThread"))}</button>`
                     : ""
                 }
@@ -2917,9 +2935,10 @@ export async function mount(root, api) {
               ${
                 job
                   ? `
-                <div class="ekb-banner ${job.state === "error" ? "ekb-banner-error" : "ekb-banner-info"}">
+                <div class="ekb-banner ${job.state === "error" ? "ekb-banner-error" : job.needsInput ? "ekb-banner-warn" : "ekb-banner-info"}">
                   <div>
                     <strong>${escapeHtml(job.harnessName || "CodexHost")} · ${escapeHtml(job.state)}</strong>
+                    ${job.needsInput ? renderAssistQuestions(job) : ""}
                     ${job.progress ? `<div class="ekb-hint">${escapeHtml(job.progress)}</div>` : ""}
                     ${job.error ? `<div>${escapeHtml(job.error)}</div>` : ""}
                   </div>
@@ -3896,9 +3915,10 @@ export async function mount(root, api) {
           }
         } else if (act === "open-assist-thread") {
           const threadId = el.getAttribute("data-thread-id") || state.assistJob?.threadId || "";
-          if (threadId && typeof api.navigate?.openThread === "function") {
+          const openThread = getOpenThread();
+          if (threadId && openThread) {
             try {
-              await api.navigate.openThread(threadId);
+              await openThread(threadId);
             } catch (err) {
               setError(err);
             }

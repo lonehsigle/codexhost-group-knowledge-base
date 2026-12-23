@@ -81,6 +81,7 @@ const MESSAGES = {
     "sidebar.toastUnbound": "已取消挂载",
     "sidebar.toastCreated": "已新建外脑索引卡",
     "assist.openThread": "在 CodexHost 中打开会话",
+    "assist.needsInput": "会话在等你回答，请打开会话作答，答完后会自动继续：",
   },
   en: {
     "app.title": "External Brain KB",
@@ -160,6 +161,7 @@ const MESSAGES = {
     "sidebar.toastUnbound": "Unmounted from room",
     "sidebar.toastCreated": "Created index card",
     "assist.openThread": "Open Thread in CodexHost",
+    "assist.needsInput": "The session is waiting for your answer. Open it to reply; indexing then continues:",
   },
 };
 

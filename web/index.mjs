@@ -16,6 +16,7 @@ import {
   readGroupSharedMemory,
   writeGroupSharedMemory,
 } from "../shared/format.mjs";
+import { publishWebNavigation } from "../shared/host-navigation.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 
 const STRIP_ICON_SVG =
@@ -960,6 +961,10 @@ export function activate(api) {
     activeSideViews.clear();
     groupChangeListeners.clear();
   });
+
+  if (typeof api.navigate?.openThread === "function") {
+    api.track?.(publishWebNavigation(globalThis.window, (threadId) => api.navigate.openThread(threadId)));
+  }
 
   // Live Group Chat updates via CodexHost v0.47.1+ `api.threads.watchGroups` (graceful no-op on older hosts)
   if (typeof api.threads?.watchGroups === "function") {

@@ -3198,7 +3198,7 @@ test("CodexHost v0.49+ Web & Page contract checks: watchGroups, openMain, openTh
   assert.ok(webJs.includes("data-cx-web-ext-right-strip-action"), "web/index.mjs should fallback to strip button for sibling task board");
 
   assert.ok(pageJs.includes("e.stopPropagation()"), "page/index.mjs must stop Escape propagation when closing inner drawers");
-  assert.ok(pageJs.includes("api.navigate?.openThread"), "page/index.mjs should support api.navigate.openThread");
+  assert.ok(pageJs.includes("resolveOpenThread("), "page/index.mjs should open sessions via shared/host-navigation.mjs");
   assert.ok(pageJs.includes('setAttribute("data-color-scheme"'), "page/index.mjs should sync data-color-scheme");
   assert.ok(pageJs.includes('setAttribute("data-host-target"'), "page/index.mjs should sync data-host-target");
 

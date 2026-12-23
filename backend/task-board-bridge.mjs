@@ -14,6 +14,11 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import {
+  artifactOriginKey,
+  normalizeComparablePath,
+  readArtifactOriginKeys,
+} from "./artifact-paths.mjs";
 
 export const GROUP_TASK_BOARD_MARKER_START = "<!-- group-task-board:start -->";
 export const GROUP_TASK_BOARD_MARKER_END = "<!-- group-task-board:end -->";
@@ -42,13 +47,20 @@ export const TASK_STATUS_LABELS = {
 export function stripLeadingAt(value) {
   return String(value ?? "")
     .trim()
-    .replace(/^@+/u, "")
+    .replace(/^[@＠]+!?/u, "")
     .trim();
 }
 
-function stripAtMentionsInText(value) {
+/**
+ * Remove everything that could address a teammate once this text reaches Group Chat:
+ * `group-member://` links, `@Name`, fullwidth `＠Name`, and the urgent `@!Name` steer.
+ * The lookbehind mirrors CodexHost's mention parser, so e-mails stay intact; npm scopes
+ * such as `@types/node` are kept as well.
+ */
+export function stripAtMentionsInText(value) {
   return String(value ?? "")
-    .replace(/(^|[\s([{"'（【「])@([A-Za-z0-9_\u4e00-\u9fff.-]+)/gu, "$1$2")
+    .replace(/\[@!?([^\]\n]+)\]\(group-member:\/\/[^)\s]+\)/gu, "$1")
+    .replace(/(?<![A-Za-z0-9_+./@＠-])[@＠](?![a-z0-9][a-z0-9._-]*\/[a-z0-9])!?(?=[\p{L}\p{N}_])/gu, "")
     .trim();
 }
 
@@ -73,18 +85,6 @@ function tokenizeQueryText(raw) {
     }
   }
   return [...terms].slice(0, 32);
-}
-
-function normalizeComparablePath(filePath) {
-  const raw = String(filePath ?? "").trim();
-  if (!raw) return "";
-  if (/^https?:\/\//iu.test(raw)) return raw.toLowerCase();
-  if (!path.isAbsolute(raw)) return raw.replace(/\\/gu, "/").toLowerCase();
-  try {
-    return path.resolve(raw).replace(/\\/gu, "/").toLowerCase();
-  } catch {
-    return raw.replace(/\\/gu, "/").toLowerCase();
-  }
 }
 
 function isLoopbackHttpUrl(rawUrl) {
@@ -157,6 +157,7 @@ function sanitizeReadOnlyTask(raw, scopeId) {
     status,
     priority,
     assignee,
+    assigneeMemberId: typeof raw.assigneeMemberId === "string" ? raw.assigneeMemberId.trim() : "",
     progressNote,
     detail,
     artifacts,
@@ -188,6 +189,7 @@ export function collectExistingKbTaskIndex(store) {
         if (norm) existingPaths.add(norm);
       }
       const notes = String(d.notes || "");
+      for (const key of readArtifactOriginKeys(notes)) existingPaths.add(key);
       const matches = notes.matchAll(/task-board:([a-z0-9._-]+):#(\d+)/giu);
       for (const m of matches) {
         existingTaskKeys.add(buildTaskOriginMarker(m[1], Number(m[2])));
@@ -220,7 +222,8 @@ export function buildTaskBoardGapFallbackPrompt({
       : []),
     `- 验收标准：补充对应文档或梳理要点后，调用外脑 MCP \`kb_upsert_index(${gapId ? `..., resolveGapId: "${gapId}"` : "..."})\` 入库并标记缺口已解决。`,
   ];
-  return lines.join("\n");
+  // Users paste this into Group Chat, where a quoted mention would wake (or steer) a member.
+  return stripAtMentionsInText(lines.join("\n"));
 }
 
 export class TaskBoardBridge {
@@ -329,7 +332,9 @@ export class TaskBoardBridge {
       const norm = normalizeComparablePath(art.path);
       return {
         ...art,
-        alreadyInKb: Boolean(norm && existingPaths.has(norm)),
+        alreadyInKb: Boolean(
+          norm && (existingPaths.has(norm) || existingPaths.has(artifactOriginKey(task.scopeId, art.path))),
+        ),
       };
     });
     const hasArtifacts = artifacts.length > 0;
@@ -604,6 +609,7 @@ export class TaskBoardBridge {
         status: task.status,
         priority: task.priority,
         assignee: task.assignee,
+        assigneeMemberId: task.assigneeMemberId,
         progressNote: task.progressNote,
         detailExcerpt: task.detail ? stripAtMentionsInText(task.detail).slice(0, 220) : "",
         artifacts: task.artifacts,
@@ -672,7 +678,7 @@ export class TaskBoardBridge {
       toolArgs.progressNote = stripAtMentionsInText(progressNote).slice(0, 300);
     }
     if (detail && String(detail).trim()) {
-      toolArgs.detail = String(detail).trim().slice(0, 6000);
+      toolArgs.detail = stripAtMentionsInText(detail).slice(0, 6000);
     }
     if (Array.isArray(artifacts) && artifacts.length > 0) {
       toolArgs.artifacts = artifacts

@@ -9,7 +9,18 @@
 - 借鉴 [OpenViking](https://github.com/volcengine/OpenViking) 与 [Basic Memory](https://github.com/basicmachines-co/basic-memory)：分层外脑按需展开（L0 摘要 → L1 大纲目录 → L2 原文行段）、**`[[wikilinks]]` 双向知识图谱**（正向引用 / 反向链接 / 相关文档）与**修订历史无损回滚**；
 - 借鉴 [mcp-memory-service](https://github.com/doobidoo/mcp-memory-service)：**知识缺口雷达（Search Gaps）自动闭环**、写入防重保护与无密钥便携 JSON 备份。
 
-## 核心特性（v1.4.0）
+## 核心特性（v1.5.0）
+
+> **v1.5.0 适配 CodexHost `v0.50`–`v0.56.0`（仍兼容更早版本）**
+>
+> - **沉淀的交付物不再随 worktree 清理丢失**：`v0.56` 支持一键清理托管 Git worktree。任务产物若位于托管 worktree 中，沉淀时会拷贝一份存入外脑；超过 50 MiB 的文件和目录仍为路径引用，并在卡片备注中提示。Agent 通过 `kb_upsert_index` 登记 worktree 内的路径时会收到提醒。
+> - **相对路径产物可以定位**：按负责人工作目录、群工作目录、其他成员工作目录的顺序查找；找不到时原样保留。
+> - **会话协助会提示待答问题**：会话向你提问时，管理台显示问题和选项，并可打开该会话作答。等待期间不计入 10 分钟超时，总时长上限为 60 分钟。
+> - **「在 CodexHost 中打开会话」在所有入口可用**：手机或其他电脑上的 CH Web 在当前浏览器内跳转，桌面端由 CodexHost 独立客户端打开。
+> - **派单与建单文案不再误唤醒群成员**：除 `@成员` 外，`@!成员`（插话）、全角 `＠成员` 和成员链接也会转为普通文字；邮箱和 `@types/node` 这类包名保持原样。
+> - **主题跟随宿主**：修正了引用不存在的宿主颜色变量的问题，CH Web 主面板和右侧栏现在使用宿主当前的背景、文字和边框颜色。
+> - **补齐 Harness 名称**：CodeBuddy、Command Code、Devin、Qoder CN、DeepSeek Harness。
+> - **未使用 `ctx.notifications`**：它要求在清单中声明 `permissions`，而 `v0.50` 之前的宿主会因此拒绝安装整个插件。
 
 > **v1.4.0 全面适配 CodexHost `v0.49.0`（兼容 `v0.45–v0.49+` 及更早版本平滑降级）**：后端接入严格 JSON 清洗、2 MiB IPC 载荷保护与 `<1s` 快速关停；群聊模型升级支持 `formerThreadIds` 四级历史席位反查、前缀 `roomId`/`threadId` 解析与远端镜像群/Peer 隔离；会话协助内置 23+ 款最新 Harness 并接入有界并发 `ctx.harnesses.describe`；CH Web 全面支持 `watchGroups` 热刷新、`openMain` 快捷进管理台、`openThread` 原生跳转、`data-cx-color-scheme`/`--cx-page-*` 亮暗主题同步、右侧栏动态缺口标题、`v0.49` 独立主面板 `Escape` 捕获防误关，以及兄弟插件单扩展隔离下的右侧 Strip 兜底跳转；打包门禁与官方 `hostExtensionManifestV2Schema` 完全对齐。
 
@@ -17,7 +28,7 @@
 
 - **与群聊任务看板（`group-task-board`）协同提效 & 单装无损降级（新增）**
   - **群任务临时协作暂存区（按群懒创建隔离目录 & `kb_task_staging`）**：在扩展数据目录下为任务协作预备物理与逻辑双隔离的临时目录 `staging/task-board/<roomId>/`（`0o700`/`0o600` 权限、单文件 2 MiB / 单群 50 MiB 配额、严格防路径穿越）及 `is_staging = 1` 独立暂存库——**仅在双装且首次写入草稿时按群懒创建**，日常零污染正式 `vault/` 与知识缺口统计；支持覆写/追加写入、全文自动分块供同群 `kb_search` 以独立 `stagingHits` 分层召回（不挤占正式 Top-K、不抑制缺口雷达）、一键**独立拷贝转正**至正式外脑库（保留 `staging-origin:` 溯源，清理暂存不影响正式资产），以及按已完成任务一键安全清理并自动回收空目录；
-  - **任务交付产物一键沉淀（严格只读，绝不改动看板文件）**：自动探测同机 `<CODEXHOST_DATA_DIR>/host-extension-data/group-task-board/boards/*.json`，在管理台顶栏（`📋 从任务看板沉淀` 抽屉双子标签「已完成交付沉淀 / 临时协作暂存区」）与 CH Web 群聊右侧栏展示待沉淀任务与暂存草稿；一键将已完成/含产物任务的交付文件按 `file_ref`/`url` 零复制建卡（Markdown 自动提取大纲、PDF 零解析直挂、相对路径原样保留），同时生成自动 `[[doc-xxxxxx]]` 双向互链的任务总结卡，并自动标记/去重已入库项；
+  - **任务交付产物一键沉淀（严格只读，绝不改动看板文件）**：自动探测同机 `<CODEXHOST_DATA_DIR>/host-extension-data/group-task-board/boards/*.json`，在管理台顶栏（`📋 从任务看板沉淀` 抽屉双子标签「已完成交付沉淀 / 临时协作暂存区」）与 CH Web 群聊右侧栏展示待沉淀任务与暂存草稿；一键将已完成/含产物任务的交付文件按 `file_ref`/`url` 零复制建卡（Markdown 自动提取大纲、PDF 零解析直挂；托管 worktree 内的文件改为独立拷贝），同时生成自动 `[[doc-xxxxxx]]` 双向互链的任务总结卡，并自动标记/去重已入库项；
   - **群聊检索只读联查同群任务（严格按群隔离、无 `@` 误唤醒）**：`kb_search`、`POST /query`、命中测试与群聊右侧栏在同群上下文中自动附带相关进行中/已完成任务及产物路径，自动剥离负责人和文本中的前导 `@` 避免误唤醒群成员；支持传 `includeTaskBoard: false` / `includeStaging: false` 显式关闭，且不传 `roomId` 或跨群时绝不泄露其他群任务与暂存稿；
   - **知识缺口一键派发看板任务（MCP 直建 + 优雅降级）**：在管理台「知识缺口雷达」与右侧栏缺口列表中，一键通过 `group-task-board` 官方本地 MCP（`group_task_create`）将高频未命中缺口派发为本群待办任务（自动附带 `gapId` 与群记忆线索）；当任务看板 MCP 离线或开启 Bearer Token 保护时，自动优雅降级为复制无 `@` 的委派建单文案；
   - **三方群共享记忆零冲突共存 & 右侧栏深链跳转**：外脑导航卡（`<!-- group-kb:... -->`）自动识别并逐字节保留人工笔记、`<!-- group-memory:... -->` 与 `<!-- group-task-board:start -->` 协议段，按 4 KiB 剩余预算自适应压缩；群聊右侧栏支持点击任务直达 `task-board` 标签（`rightSidebar.openTab("task-board", { params: { roomId, taskId } })`）并响应 `context.params` / `onParamsChange` 跨插件深链检索；
@@ -106,8 +117,8 @@
 需要 Node.js 22.5+（内置 `node:sqlite`），无第三方依赖：
 
 ```bash
-npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、CodexHost v0.49+ 专项适配、BM25+向量/重排与 MCP 隔离全套 29 项测试
-npm run pack    # 校验 v0.49 Manifest Schema、样式同步守卫、体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.4.0.zip
+npm test        # 运行零配置索引、文件夹/压缩包、群记忆与任务看板双装/单装降级、暂存区全链路、CodexHost v0.49–v0.56 专项适配、BM25+向量/重排与 MCP 隔离全套测试
+npm run pack    # 校验 v0.56 Manifest Schema、样式同步守卫、体积上限与静态安全扫描，打包 dist/group-knowledge-base-v1.5.0.zip
 npm run preview # 启动本地交互预览（内置模拟 group-memory、group-task-board 看板与本地 mock MCP、示例文件夹与三方群共享记忆）
 ```
 

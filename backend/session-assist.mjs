@@ -18,6 +18,8 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 15_000;
 const INFO_CACHE_TTL_MS = 15_000;
 const MAX_SESSION_DURATION_MS = 10 * 60_000;
+// While the session waits for the user's answer the 10-minute budget restarts, up to this cap.
+const MAX_SESSION_LIFETIME_MS = 60 * 60_000;
 const JOB_TTL_MS = 45 * 60_000;
 const MAX_STORED_JOBS = 25;
 
@@ -31,8 +33,12 @@ export const KNOWN_HARNESS_LABELS = {
   opencode: "OpenCode",
   deepseek: "DeepSeek",
   dsh: "DeepSeek Harness",
+  "deepseek-harness": "DeepSeek Harness",
+  codebuddy: "CodeBuddy",
+  "command-code": "Command Code",
+  devin: "Devin",
   pi: "Pi",
-  omp: "OMP",
+  omp: "Oh My Pi",
   zcode: "ZCode",
   gemini: "Gemini CLI",
   "gemini-cli": "Gemini CLI",
@@ -50,6 +56,7 @@ export const KNOWN_HARNESS_LABELS = {
   workbuddy: "WorkBuddy",
   "workbuddy-cn": "WorkBuddy CN",
   qoder: "Qoder",
+  "qoder-cn": "Qoder CN",
   qwen: "Qwen",
   "qwen-code": "Qwen Code",
   copilot: "GitHub Copilot",
@@ -446,6 +453,21 @@ function latestProgressText(snapshot) {
   return "";
 }
 
+/** Readable form of `pendingQuestions` from `/v1/thread/read`; `request.questions[]` holds the prompts. */
+export function summarizePendingQuestions(snapshot) {
+  const pending = Array.isArray(snapshot?.pendingQuestions) ? snapshot.pendingQuestions : [];
+  return pending
+    .flatMap((item) => (Array.isArray(item?.request?.questions) ? item.request.questions : [item?.request]))
+    .map((question) => ({
+      prompt: String(question?.question ?? question?.prompt ?? question?.title ?? question?.header ?? "").trim().slice(0, 400),
+      options: (Array.isArray(question?.options) ? question.options : [])
+        .map((option) => String(option?.label ?? option ?? "").trim().slice(0, 120))
+        .filter(Boolean)
+        .slice(0, 8),
+    }))
+    .slice(0, 4);
+}
+
 export class SessionAssistManager {
   constructor({
     dataDir,
@@ -680,6 +702,9 @@ export class SessionAssistManager {
       harnessName: harnessEntry.name,
       deepLink: String(started?.deepLink || `codex://threads/${threadId}`),
       progress: "",
+      needsInput: false,
+      pendingQuestions: [],
+      deadlineAt: now + MAX_SESSION_DURATION_MS,
       files,
       defaultKbSlug: targetKbSlug,
       result: null,
@@ -697,10 +722,13 @@ export class SessionAssistManager {
     if (!job) throw new Error("Session assist job not found");
     if (job.state !== "running") return this.#serializeJob(job);
 
-    if (Date.now() - job.createdAt > MAX_SESSION_DURATION_MS) {
+    if (Date.now() > job.deadlineAt) {
+      const unanswered = job.needsInput;
       await this.cancel({ jobId: job.id });
       job.state = "error";
-      job.error = "会话协助导入超时（超过 10 分钟），已自动取消。";
+      job.error = unanswered
+        ? "会话一直在等待你的回答，已自动取消。"
+        : "会话协助导入超时（超过 10 分钟），已自动取消。";
       return this.#serializeJob(job);
     }
 
@@ -724,6 +752,11 @@ export class SessionAssistManager {
     job.threadStatus = String(snapshot?.status || job.threadStatus || "running");
     const prog = latestProgressText(snapshot);
     if (prog) job.progress = prog;
+    job.pendingQuestions = summarizePendingQuestions(snapshot);
+    job.needsInput = job.threadStatus === "running" && job.pendingQuestions.length > 0;
+    if (job.needsInput) {
+      job.deadlineAt = Math.min(Date.now() + MAX_SESSION_DURATION_MS, job.createdAt + MAX_SESSION_LIFETIME_MS);
+    }
 
     if (job.threadStatus === "completed") {
       let rawText =
@@ -829,6 +862,8 @@ export class SessionAssistManager {
       harnessName: job.harnessName,
       deepLink: job.deepLink,
       progress: job.progress,
+      needsInput: job.state === "running" && job.needsInput,
+      pendingQuestions: job.state === "running" ? job.pendingQuestions : [],
       elapsedMs: Math.max(0, Date.now() - job.createdAt),
       result: job.result,
       error: job.error,
