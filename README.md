@@ -9,7 +9,13 @@
 - 借鉴 [OpenViking](https://github.com/volcengine/OpenViking) 与 [Basic Memory](https://github.com/basicmachines-co/basic-memory)：分层外脑按需展开（L0 摘要 → L1 大纲目录 → L2 原文行段）、**`[[wikilinks]]` 双向知识图谱**（正向引用 / 反向链接 / 相关文档）与**修订历史无损回滚**；
 - 借鉴 [mcp-memory-service](https://github.com/doobidoo/mcp-memory-service)：**知识缺口雷达（Search Gaps）自动闭环**、写入防重保护与无密钥便携 JSON 备份。
 
-## 核心特性（v1.5.0）
+## 核心特性（v1.6.0）
+
+> **v1.6.0 适配 CodexHost `v0.57`–`v0.65+` 与 `group-task-board` v1.9.0 后台委派联动**
+>
+> - **适配轻量协作模式与 v0.65+ 群聊元数据**：`backend/rooms.mjs` 完整解析 PR `#2901`/`#2902` 的 `lightweightMode` / `lightweightActive`、`custom:<filename>` 群头像、`createdByThreadId` 与已变为可选的 `formerSeatHistoryVersion`；MCP `kb_list` 输出与结构化响应同步呈现轻量协作状态。
+> - **无缝承接 `group-task-board` v1.9.0 后台委派完整报告**：`kb_task_staging(action="write")` 接收后台委派自动写入的完整研究/执行报告并建立全文暂存索引（供同群 `kb_search` 以 `stagingHits` 分层检索、并支持一键独立拷贝转正入正式外脑库）；`kb_task_staging(action="list")` 同步回传对应任务的 `taskBackgroundState`。
+> - **只读看板桥接感知后台运行态**：`TaskBoardBridge` 新增只读解析 `task.background` 状态，自动跳过仍在后台排队/运行/待回答中的任务（避免中途半成品误入「待沉淀交付」抽屉），并在同群任务联查（`searchTasks`）与状态统计中透出 `backgroundState`、`backgroundReadOnly`、`backgroundReportPath` 与 `backgroundRunningCount`。
 
 > **v1.5.0 适配 CodexHost `v0.50`–`v0.56.0`（仍兼容更早版本）**
 >

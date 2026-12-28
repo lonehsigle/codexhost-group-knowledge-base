@@ -125,6 +125,15 @@ function normalizeRoom(raw, expectedId) {
     typeof raw.leaderMemberId === "string" && raw.leaderMemberId.trim()
       ? raw.leaderMemberId.trim()
       : null;
+  const lightweightMode = raw.lightweightMode === true;
+  const lightweightActive = Boolean(
+    lightweightMode &&
+      leaderMemberId &&
+      members.some((m) => m.memberId === leaderMemberId && m.status !== "removed"),
+  );
+  const avatar = typeof raw.avatar === "string" && raw.avatar.trim() ? raw.avatar.trim() : null;
+  const createdByThreadId =
+    extractThreadId(typeof raw.createdByThreadId === "string" ? raw.createdByThreadId : "") || null;
   const formerSeatHistoryVersion =
     Number.isInteger(raw.formerSeatHistoryVersion) && raw.formerSeatHistoryVersion >= 0
       ? raw.formerSeatHistoryVersion
@@ -132,6 +141,7 @@ function normalizeRoom(raw, expectedId) {
   return {
     roomId,
     title,
+    avatar,
     defaultCwd: typeof raw.defaultCwd === "string" ? raw.defaultCwd : null,
     workspaceDirs: [
       raw.projectlessWorkspace?.outputDirectory,
@@ -142,6 +152,9 @@ function normalizeRoom(raw, expectedId) {
     lastSeq: Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0 ? raw.lastSeq : 0,
     memoryMaxBytes,
     leaderMemberId,
+    lightweightMode,
+    lightweightActive,
+    createdByThreadId,
     formerSeatHistoryVersion,
     updatedAt:
       typeof raw.updatedAt === "string"

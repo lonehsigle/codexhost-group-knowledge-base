@@ -132,6 +132,36 @@ function sanitizeReadOnlyArtifact(raw) {
   };
 }
 
+const ACTIVE_BACKGROUND_STATES = new Set(["queued", "starting", "running", "waiting"]);
+const BACKGROUND_STATES = new Set([
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+function sanitizeReadOnlyBackground(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const state = typeof raw.state === "string" && BACKGROUND_STATES.has(raw.state) ? raw.state : "";
+  if (!state) return null;
+  return {
+    state,
+    readOnly: raw.readOnly === true,
+    outcome: raw.outcome === "done" || raw.outcome === "blocked" ? raw.outcome : null,
+    attempt: Number.isInteger(raw.attempt) && raw.attempt > 0 ? raw.attempt : 1,
+    reportPath: typeof raw.reportPath === "string" && raw.reportPath.trim() ? raw.reportPath.trim() : "",
+    threadId: typeof raw.threadId === "string" && raw.threadId.trim() ? raw.threadId.trim() : "",
+    finishedAt: typeof raw.finishedAt === "string" ? raw.finishedAt : "",
+  };
+}
+
+function isBackgroundRunning(task) {
+  return Boolean(task?.background?.state && ACTIVE_BACKGROUND_STATES.has(task.background.state));
+}
+
 function sanitizeReadOnlyTask(raw, scopeId) {
   if (!raw || typeof raw !== "object") return null;
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
@@ -147,6 +177,7 @@ function sanitizeReadOnlyTask(raw, scopeId) {
   const artifacts = Array.isArray(raw.artifacts)
     ? raw.artifacts.map(sanitizeReadOnlyArtifact).filter(Boolean)
     : [];
+  const background = sanitizeReadOnlyBackground(raw.background);
 
   return {
     id,
@@ -161,6 +192,7 @@ function sanitizeReadOnlyTask(raw, scopeId) {
     progressNote,
     detail,
     artifacts,
+    background,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
     completedAt: typeof raw.completedAt === "string" ? raw.completedAt : "",
@@ -339,7 +371,9 @@ export class TaskBoardBridge {
     });
     const hasArtifacts = artifacts.length > 0;
     const hasSummaryContent = Boolean(task.detail || task.progressNote);
-    const isDeliverable = hasArtifacts || (task.status === "done" && hasSummaryContent);
+    const backgroundRunning = isBackgroundRunning(task);
+    // Avoid promoting half-finished artifacts while a background delegation run is still active.
+    const isDeliverable = !backgroundRunning && (hasArtifacts || (task.status === "done" && hasSummaryContent));
     const allArtifactsInKb = hasArtifacts && artifacts.every((a) => a.alreadyInKb);
     const taskMarkerInKb = existingTaskKeys.has(taskOriginKey);
     const alreadyInKb = hasArtifacts ? allArtifactsInKb && (taskMarkerInKb || !task.detail) : taskMarkerInKb;
@@ -351,6 +385,8 @@ export class TaskBoardBridge {
       roomTitle: roomTitleMap?.get(task.scopeId) || task.scopeId.slice(0, 8),
       artifacts,
       hasArtifacts,
+      backgroundState: task.background?.state || "",
+      backgroundRunning,
       isDeliverable,
       alreadyInKb,
       unpromotedArtifactCount,
@@ -369,6 +405,7 @@ export class TaskBoardBridge {
         boardCount: 0,
         totalTaskCount: 0,
         activeTaskCount: 0,
+        backgroundRunningCount: 0,
         doneTaskCount: 0,
         deliverableCandidateCount: 0,
         pendingDeliverableCount: 0,
@@ -379,6 +416,7 @@ export class TaskBoardBridge {
     const boards = this.listAllBoards();
     let totalTaskCount = 0;
     let activeTaskCount = 0;
+    let backgroundRunningCount = 0;
     let doneTaskCount = 0;
     let deliverableCandidateCount = 0;
     let pendingDeliverableCount = 0;
@@ -386,6 +424,7 @@ export class TaskBoardBridge {
     for (const board of boards) {
       for (const task of board.tasks) {
         totalTaskCount += 1;
+        if (isBackgroundRunning(task)) backgroundRunningCount += 1;
         if (task.status === "todo" || task.status === "in_progress" || task.status === "blocked") {
           activeTaskCount += 1;
         } else if (task.status === "done") {
@@ -410,6 +449,7 @@ export class TaskBoardBridge {
       boardCount: boards.length,
       totalTaskCount,
       activeTaskCount,
+      backgroundRunningCount,
       doneTaskCount,
       deliverableCandidateCount,
       pendingDeliverableCount,
@@ -613,6 +653,9 @@ export class TaskBoardBridge {
         progressNote: task.progressNote,
         detailExcerpt: task.detail ? stripAtMentionsInText(task.detail).slice(0, 220) : "",
         artifacts: task.artifacts,
+        backgroundState: task.background?.state || "",
+        backgroundReadOnly: task.background?.readOnly === true,
+        backgroundReportPath: task.background?.reportPath || "",
         updatedAt: task.updatedAt,
         isActive: task.status === "in_progress" || task.status === "blocked" || task.status === "todo",
         score,

@@ -1132,7 +1132,9 @@ export class McpKnowledgeServer {
         const defaultRerank = this.store.getDefaultModelProfile("rerank");
         const summaryLines = [
           `External Brain Mode: ${defaultEmb ? `Hybrid Vector (${defaultEmb.modelName})` : "Zero-Config Index-First (no embedding model needed)"}`,
-          roomId ? `Room: ${room?.title || roomId} (${roomId})` : "Scope: All visible knowledge bases",
+          roomId
+            ? `Room: ${room?.title || roomId} (${roomId})${room?.lightweightActive ? " [Lightweight Mode]" : ""}`
+            : "Scope: All visible knowledge bases",
           `Mounted Knowledge Bases (${kbs.length}):`,
           ...kbs.map(
             (k) =>
@@ -1144,6 +1146,7 @@ export class McpKnowledgeServer {
           structuredContent: toJsonSafe({
             roomId,
             roomTitle: room?.title || null,
+            ...(room?.lightweightMode ? { lightweightMode: true, lightweightActive: room.lightweightActive === true } : {}),
             ...(matchedFormerThread ? { matchedFormerThread: true } : {}),
             mode: defaultEmb ? "hybrid" : "index",
             embeddingModel: defaultEmb?.modelName || null,
@@ -1646,16 +1649,27 @@ export class McpKnowledgeServer {
               const board = boardCache.get(it.roomId);
               const found = board?.tasks?.find((t) => t.shortId === it.taskShortId) || null;
               if (found) {
-                taskInfo = { shortId: found.shortId, title: found.title, status: found.status };
+                taskInfo = {
+                  shortId: found.shortId,
+                  title: found.title,
+                  status: found.status,
+                  backgroundState: found.background?.state || "",
+                };
               }
             }
-            return { ...it, taskStatus: taskInfo?.status || "", taskTitle: taskInfo?.title || "" };
+            return {
+              ...it,
+              taskStatus: taskInfo?.status || "",
+              taskTitle: taskInfo?.title || "",
+              taskBackgroundState: taskInfo?.backgroundState || "",
+            };
           });
           const lines = enriched.length
             ? [
                 `Task Staging Drafts (${enriched.length}):`,
                 ...enriched.map((it) => {
-                  const taskTag = it.taskShortId > 0 ? `#${it.taskShortId}${it.taskStatus ? ` ${it.taskStatus}` : ""}` : "shared";
+                  const bgTag = it.taskBackgroundState ? ` bg:${it.taskBackgroundState}` : "";
+                  const taskTag = it.taskShortId > 0 ? `#${it.taskShortId}${it.taskStatus ? ` ${it.taskStatus}` : ""}${bgTag}` : "shared";
                   const promoted = it.alreadyPromoted ? " [promoted]" : "";
                   return `- [${it.shortId} | ${taskTag}${promoted}] **${it.title}** (${it.fileSize} B, v${it.version})\n  Path: \`${it.filePath}\``;
                 }),
