@@ -453,7 +453,7 @@
 /* External Brain Knowledge Base — Cross-platform Desktop & Web Page Styles */
 
 .ekb-root {
-  --ekb-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #f7f9fc));
+  --ekb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, var(--dsw-alias-bg-layer-1, #f7f9fc)));
   --ekb-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #ffffff));
   --ekb-surface-2: var(--cx-page-surface-2, #f1f5f9);
   --ekb-surface-hover: #eef2f7;
@@ -539,7 +539,7 @@
 :host([data-color-scheme="dark"]) .ekb-root,
 [data-cx-color-scheme="dark"] .ekb-root:not([data-ekb-theme="light"]),
 [data-color-scheme="dark"] .ekb-root:not([data-ekb-theme="light"]) {
-  --ekb-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #0c1118));
+  --ekb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, var(--dsw-alias-bg-layer-1, #0c1118)));
   --ekb-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #131b26));
   --ekb-surface-2: color-mix(in srgb, var(--ekb-text) 6%, var(--ekb-surface));
   --ekb-surface-hover: color-mix(in srgb, var(--ekb-text) 10%, var(--ekb-surface));
@@ -1884,7 +1884,7 @@
 
 @media (prefers-color-scheme: dark) {
   .ekb-root:not([data-ekb-theme="light"]):not([data-color-scheme="light"]) {
-    --ekb-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #0c1118));
+    --ekb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, var(--dsw-alias-bg-layer-1, #0c1118)));
     --ekb-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #131b26));
     --ekb-surface-2: color-mix(in srgb, var(--ekb-text) 6%, var(--ekb-surface));
     --ekb-surface-hover: color-mix(in srgb, var(--ekb-text) 10%, var(--ekb-surface));

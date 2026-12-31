@@ -88,6 +88,17 @@ function normalizeMember(raw) {
       : typeof raw.roleSnapshot?.name === "string" && raw.roleSnapshot.name.trim()
         ? raw.roleSnapshot.name.trim()
         : null;
+  // CodexHost v0.70.0 PR #3556: persisted consecutive public-reply failure state
+  const rawFailure =
+    raw.replyFailure && typeof raw.replyFailure === "object" ? raw.replyFailure : null;
+  const replyFailureCount =
+    Number.isInteger(rawFailure?.count) && rawFailure.count > 0 ? rawFailure.count : 0;
+  const replyFailureTriggerSeq =
+    replyFailureCount > 0 &&
+    Number.isInteger(rawFailure?.triggerSeq) &&
+    rawFailure.triggerSeq > 0
+      ? rawFailure.triggerSeq
+      : null;
   return {
     memberId,
     handle,
@@ -96,6 +107,8 @@ function normalizeMember(raw) {
     formerThreadIds,
     harnessId: typeof raw.harnessId === "string" ? raw.harnessId : null,
     status,
+    replyFailureCount,
+    replyFailureTriggerSeq,
     cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
     roleSlug: typeof raw.roleSlug === "string" ? raw.roleSlug : null,
     roleName,

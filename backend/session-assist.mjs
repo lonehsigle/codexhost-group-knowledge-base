@@ -28,6 +28,7 @@ const HARNESS_DESCRIBE_TIMEOUT_MS = 1_500;
 
 export const KNOWN_HARNESS_LABELS = {
   codex: "Codex",
+  "codex-usage": "Codex",
   claude: "Claude Code",
   "claude-code": "Claude Code",
   opencode: "OpenCode",
@@ -61,6 +62,9 @@ export const KNOWN_HARNESS_LABELS = {
   "qwen-code": "Qwen Code",
   copilot: "GitHub Copilot",
   grok: "Grok",
+  "grok-bot": "Grok Bot",
+  muse: "Muse Code",
+  "muse-app": "Meta Muse",
   roo: "Roo Code",
   aider: "Aider",
   cline: "Cline",
