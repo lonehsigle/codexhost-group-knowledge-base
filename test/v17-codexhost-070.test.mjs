@@ -11,9 +11,9 @@ import { formatHarnessLabel } from "../backend/session-assist.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-test("manifest.json v1.7.0 satisfies CodexHost v0.70.0 160-char summary budget", async () => {
+test("manifest.json v1.8.0 satisfies CodexHost v0.71+ 160-char summary budget", async () => {
   const manifest = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.7.0");
+  assert.equal(manifest.version, "1.8.0");
   assert.equal("permissions" in manifest, false);
   assert.ok(manifest.description["zh-CN"].length <= 160, `zh-CN description length=${manifest.description["zh-CN"].length}`);
 });

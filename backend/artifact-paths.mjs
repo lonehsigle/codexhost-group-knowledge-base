@@ -85,13 +85,40 @@ export function isManagedWorktreePath(filePath, roots) {
 }
 
 /**
- * Find the file a relative artifact path refers to: the assignee's workspace first, then the
- * room's, then other members'. Returns "" when nothing matches so callers keep the path verbatim.
+ * CodexHost v0.71.0+ (PR #3684/#3687) separates an Agent Artifact's physical execution/binding
+ * directory (`workspaceRoot` / `cwd`) from its movable display project path (`projectPath`).
+ * Reading, binding, syncing, and opening files must prefer `workspaceRoot` and only fall back
+ * to `projectPath` for legacy records that did not store `workspaceRoot` separately.
  */
-export function resolveRelativeArtifact(artifactPath, room, assigneeMemberId = "") {
+export function resolveCodexHostArtifactWorkspaceRoot(artifactRecord) {
+  if (!artifactRecord || typeof artifactRecord !== "object") return "";
+  const candidates = [
+    artifactRecord.workspaceRoot,
+    artifactRecord.cwd,
+    artifactRecord.projectPath,
+  ];
+  for (const dir of candidates) {
+    if (typeof dir === "string" && dir.trim() && path.isAbsolute(dir.trim())) {
+      return dir.trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * Find the file a relative artifact path refers to: an explicit CodexHost v0.71+ `workspaceRoot`
+ * (when supplied), then the assignee's workspace, then the room's, then other members'.
+ * Returns "" when nothing matches so callers keep the path verbatim.
+ */
+export function resolveRelativeArtifact(artifactPath, room, assigneeMemberId = "", options = null) {
   const members = (room?.members ?? []).filter((m) => m.status !== "removed" && m.cwd);
   const assignee = members.find((m) => m.memberId === assigneeMemberId);
+  const explicitWorkspaceRoot =
+    options && typeof options === "object"
+      ? resolveCodexHostArtifactWorkspaceRoot(options)
+      : "";
   const bases = [
+    explicitWorkspaceRoot,
     assignee?.cwd,
     room?.defaultCwd,
     ...(room?.workspaceDirs ?? []),
